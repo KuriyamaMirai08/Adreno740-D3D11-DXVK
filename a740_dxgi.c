@@ -1,0 +1,872 @@
+/*
+ * Adreno 740 Pure-DXVK WDDM D3D11 UMD — DXGI Present, Blt/Blt1 (GPU Stretch/Convert), Rotation
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * Adapted from Droid-VM/virtio-d3d11 dxgi.c & Triton blit shaders.
+ */
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "a740_d11_common.h"
+#include "a740_dxvk.h"
+#include <tritonBlitShaders.h>
+
+/* =========================================================================
+ * Kernel Present Context (NodeOrdinal=0, EngineAffinity=1 for MultiEngineAware KMD)
+ * ========================================================================= */
+static HRESULT a740_ensure_km_context_locked(A740D11Device *device) {
+    if (device->base.hKMContext)
+        return S_OK;
+    if (!device->base.KTCallbacks.pfnCreateContextCb)
+        return E_FAIL;
+
+    D3DDDICB_CREATECONTEXT cc = {0};
+    cc.NodeOrdinal    = 0;
+    cc.EngineAffinity = 1; /* Required by Adreno740.sys MultiEngineAware KMD */
+
+    HRESULT hr = device->base.KTCallbacks.pfnCreateContextCb(device->base.hRTDevice.handle, &cc);
+    if (FAILED(hr) || !cc.hContext) {
+        A740_ERR("CreateContextCb(Node=0 Affinity=1) failed hr=0x%08lx", (unsigned long)hr);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    device->base.hKMContext = cc.hContext;
+    return S_OK;
+}
+
+/* =========================================================================
+ * Thread-Safe GPU-Done Fence Synchronization (DXVK ID3D11Fence + Event Pool)
+ * ========================================================================= */
+static HANDLE a740_acquire_event_locked(A740D11Device *device, int *out_slot) {
+    for (UINT i = 0; i < device->base.presentEventPoolCount; i++) {
+        if (device->base.presentEventPool[i] && !device->base.presentEventPoolArmed[i]) {
+            device->base.presentEventPoolArmed[i] = TRUE;
+            ResetEvent(device->base.presentEventPool[i]);
+            *out_slot = (int)i;
+            return device->base.presentEventPool[i];
+        }
+    }
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!ev) {
+        *out_slot = -1;
+        return NULL;
+    }
+    if (device->base.presentEventPoolCount < TRITON_PRESENT_EVENT_POOL) {
+        UINT idx = device->base.presentEventPoolCount++;
+        device->base.presentEventPool[idx] = ev;
+        device->base.presentEventPoolArmed[idx] = TRUE;
+        *out_slot = (int)idx;
+    } else {
+        *out_slot = -1;
+    }
+    return ev;
+}
+
+#ifndef D3DDDIERR_DEVICEREMOVED
+#define D3DDDIERR_DEVICEREMOVED ((HRESULT)0x88760870L)
+#endif
+
+HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
+    if (!device->base.pCtx1)
+        return S_OK;
+
+    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+        device->base.presentFenceDisabled = TRUE;
+        tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
+        return D3DDDIERR_DEVICEREMOVED;
+    }
+
+    if (!device->base.presentLockInit) {
+        if (run_ahead > 0u && device->base.pDev1) {
+            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
+                ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        } else {
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        }
+        return S_OK;
+    }
+
+    EnterCriticalSection(&device->base.presentLock);
+    if (!device->base.presentFenceReady || device->base.presentFenceDisabled ||
+        !device->base.pPresentFence || !device->base.pCtx4) {
+        if (run_ahead > 0u && device->base.pDev1) {
+            if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
+                ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        } else {
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        }
+        LeaveCriticalSection(&device->base.presentLock);
+        return S_OK;
+    }
+
+    UINT64 sig_val = ++device->base.presentFenceValue;
+    HRESULT hr = ID3D11DeviceContext4_Signal(device->base.pCtx4, device->base.pPresentFence, sig_val);
+    if (run_ahead > 0u && device->base.pDev1) {
+        /* Push DXVK's CS queue all the way into KMD RING[2] FIFO so Bo->LastFence is
+         * stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
+        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
+    } else {
+        ID3D11DeviceContext1_Flush(device->base.pCtx1);
+    }
+    if (FAILED(hr)) {
+        LeaveCriticalSection(&device->base.presentLock);
+        return hr;
+    }
+
+    /* Droid-VM Triton bounded run-ahead pacing: wait on frame (N - run_ahead) so
+     * CPU command recording overlaps GPU execution instead of draining the pipeline
+     * to idle on every frame. run_ahead == 0 performs a full synchronous drain. */
+    UINT64 wait_val = (run_ahead == 0u)
+        ? sig_val
+        : ((sig_val > (UINT64)run_ahead + 1ULL) ? (sig_val - (UINT64)run_ahead) : 0ULL);
+    if (wait_val == 0ULL) {
+        LeaveCriticalSection(&device->base.presentLock);
+        return S_OK;
+    }
+
+    int slot = -1;
+    HANDLE ev = a740_acquire_event_locked(device, &slot);
+    if (!ev) {
+        LeaveCriticalSection(&device->base.presentLock);
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+
+    hr = ID3D11Fence_SetEventOnCompletion(device->base.pPresentFence, wait_val, ev);
+    if (FAILED(hr)) {
+        if (slot >= 0)
+            device->base.presentEventPoolArmed[slot] = FALSE;
+        else
+            CloseHandle(ev);
+        LeaveCriticalSection(&device->base.presentLock);
+        return hr;
+    }
+    LeaveCriticalSection(&device->base.presentLock);
+
+    /* Wait outside presentLock so concurrent DWM swapchains overlap waits cleanly. */
+    DWORD wait = WaitForSingleObject(ev, TRITON_PRESENT_DEADLINE_MS * (TRITON_PRESENT_MAX_EXTENSIONS + 1));
+
+    EnterCriticalSection(&device->base.presentLock);
+    if (slot >= 0) {
+        if (wait == WAIT_OBJECT_0)
+            device->base.presentEventPoolArmed[slot] = FALSE;
+        /* If timed out, keep Armed=TRUE so no future present reuses a still-armed event. */
+    } else if (wait == WAIT_OBJECT_0) {
+        CloseHandle(ev);
+    }
+    LeaveCriticalSection(&device->base.presentLock);
+
+    if (wait != WAIT_OBJECT_0) {
+        A740_WARN("sync_gpu_paced: wait timed out (wait=%lu val=%llu sig=%llu ahead=%u)",
+                  (unsigned long)wait, (unsigned long long)wait_val,
+                  (unsigned long long)sig_val, run_ahead);
+        if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            device->base.presentFenceDisabled = TRUE;
+            tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
+            return D3DDDIERR_DEVICEREMOVED;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT a740_sync_gpu_done(A740D11Device *device) {
+    return a740_sync_gpu_paced(device, 0u);
+}
+
+/* =========================================================================
+ * DXGI Present
+ * ========================================================================= */
+HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
+    if (!pArgs || !pArgs->hDevice) {
+        A740_ERR("Present: E_INVALIDARG (pArgs=%p)", (void *)pArgs);
+        return E_INVALIDARG;
+    }
+
+    A740D11Device *device   = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+    A740D11Resource *src    = (A740D11Resource *)(uintptr_t)pArgs->hSurfaceToPresent;
+    A740D11Resource *dst    = (A740D11Resource *)(uintptr_t)pArgs->hDstResource;
+    A740_INFO("Present: src=%p(alloc=0x%x %ux%u) dst=%p(alloc=0x%x) fl=0x%x int=%u cb=%p",
+              (void *)src, src ? (unsigned)src->base.hKMAllocation : 0u,
+              src ? src->base.Width : 0u, src ? src->base.Height : 0u,
+              (void *)dst, dst ? (unsigned)dst->base.hKMAllocation : 0u,
+              (unsigned)pArgs->Flags.Value, (unsigned)pArgs->FlipInterval,
+              (void *)device->base.pfnPresentCb);
+    if (!src || src->base.hKMAllocation == 0) {
+        A740_WARN("Present: source has no KM allocation (src=%p)", (void *)src);
+        return S_OK;
+    }
+
+    InterlockedIncrement(&device->base.presentInFlight);
+
+    /* Bounded CPU/GPU run-ahead pacing:
+     * - Multi-buffer FLIP/primary chains: run ahead up to min(chainLen - 1, TRITON_PRESENT_MAX_AHEAD - 1)
+     *   (KMD DispScanoutWork / RING[2] FIFO wait on Bo->LastFence, so never scans out an unfinished frame).
+     * - Legacy BitBlt DISCARD/SEQUENTIAL (!IsPresentable): run ahead 1 frame (KMD EngThread::Blt waits
+     *   on HwWaitFenceEx(Bo->LastFence) before reading pixels, letting CPU record frame N+1 while GPU
+     *   finishes frame N). */
+    UINT run_ahead = 0u;
+    UINT chain_len = device->base.lastFlipChainLength;
+    if (chain_len >= 2u) {
+        run_ahead = chain_len - 1u;
+        if (run_ahead > TRITON_PRESENT_MAX_AHEAD - 1u)
+            run_ahead = TRITON_PRESENT_MAX_AHEAD - 1u;
+    } else if (!src->base.IsPresentable) {
+        run_ahead = 1u;
+    }
+    if (run_ahead != device->base.lastPaceDepthLogged) {
+        device->base.lastPaceDepthLogged = run_ahead;
+        A740_INFO("Present pacing depth=%u (chain=%u prim=%d)",
+                  run_ahead, chain_len, src->base.IsPresentable ? 1 : 0);
+    }
+
+    HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
+    if (SUCCEEDED(hr) && device->base.pfnPresentCb) {
+        if (device->base.presentLockInit)
+            EnterCriticalSection(&device->base.kmCtxLock);
+        hr = a740_ensure_km_context_locked(device);
+        if (SUCCEEDED(hr)) {
+            DXGIDDICB_PRESENT cb = {0};
+            cb.hSrcAllocation = src->base.hKMAllocation;
+            cb.hDstAllocation = dst ? dst->base.hKMAllocation : 0; /* Supports DWM Blt-Present! */
+            cb.pDXGIContext   = pArgs->pDXGIContext;
+            cb.hContext       = device->base.hKMContext;
+            hr = device->base.pfnPresentCb(device->base.hRTDevice.handle, &cb);
+            if (hr != S_OK && SUCCEEDED(hr)) {
+                A740_WARN("PresentCb returned status hr=0x%08lx src=0x%x dst=0x%x fl=0x%x",
+                          (unsigned long)hr, (unsigned)cb.hSrcAllocation,
+                          (unsigned)cb.hDstAllocation, (unsigned)pArgs->Flags.Value);
+            } else if (SUCCEEDED(hr)) {
+                A740_INFO("PresentCb -> S_OK (src=0x%x dst=0x%x)",
+                          (unsigned)cb.hSrcAllocation, (unsigned)cb.hDstAllocation);
+            }
+        }
+        if (device->base.presentLockInit)
+            LeaveCriticalSection(&device->base.kmCtxLock);
+    }
+
+    InterlockedDecrement(&device->base.presentInFlight);
+
+    if (FAILED(hr)) {
+        A740_ERR("Present failed: hr=0x%08lx src=0x%x dst=0x%x fl=0x%x",
+                 (unsigned long)hr, (unsigned)src->base.hKMAllocation,
+                 dst ? (unsigned)dst->base.hKMAllocation : 0u,
+                 (unsigned)pArgs->Flags.Value);
+        return hr;
+    }
+
+    tritonPerformAmortizedProcessing(&device->base);
+    return hr;
+}
+
+/* =========================================================================
+ * DXGI 1.3+ Present1 (WDDM 1.3 / 2.0 / 2.1 swapchains & IDXGISwapChain1::Present1)
+ * ========================================================================= */
+HRESULT APIENTRY a740_dxgi_present1(DXGI_DDI_ARG_PRESENT1 *pArgs) {
+    if (!pArgs || !pArgs->hDevice) {
+        A740_ERR("Present1: E_INVALIDARG (pArgs=%p)", (void *)pArgs);
+        return E_INVALIDARG;
+    }
+    A740_INFO("Present1: count=%u dst=%p fl=0x%x int=%u dirty=%u",
+              pArgs->SurfacesToPresent, (void *)(uintptr_t)pArgs->hDstResource,
+              (unsigned)pArgs->Flags.Value, (unsigned)pArgs->FlipInterval,
+              pArgs->DirtyRects);
+    if (!pArgs->phSurfacesToPresent || pArgs->SurfacesToPresent == 0u)
+        return S_OK;
+
+    DXGI_DDI_ARG_PRESENT p0 = {0};
+    p0.hDevice             = pArgs->hDevice;
+    p0.hSurfaceToPresent   = pArgs->phSurfacesToPresent[0].hSurface;
+    p0.SrcSubResourceIndex = pArgs->phSurfacesToPresent[0].SubResourceIndex;
+    p0.hDstResource        = pArgs->hDstResource;
+    p0.DstSubResourceIndex = pArgs->DstSubResourceIndex;
+    p0.pDXGIContext        = pArgs->pDXGIContext;
+    p0.Flags               = pArgs->Flags;
+    p0.FlipInterval        = pArgs->FlipInterval;
+    return a740_dxgi_present(&p0);
+}
+
+/* =========================================================================
+ * GPU Shader Stretch / Format-Convert Blit (using precompiled SM5 tritonBlitShaders)
+ * ========================================================================= */
+static DXGI_FORMAT a740_make_view_format(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return DXGI_FORMAT_B8G8R8X8_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:                                return fmt;
+    }
+}
+
+static bool a740_ensure_blit_rig_locked(A740D11Device *device) {
+    if (device->base.pBlitVS && device->base.pBlitPS &&
+        device->base.pBlitSampler && device->base.pBlitCB)
+        return true;
+    if (device->base.blitInitFailed)
+        return false;
+
+    HRESULT hr = ID3D11Device1_CreateVertexShader(
+        device->base.pDev1, g_tritonBlitVS, sizeof(g_tritonBlitVS), NULL, &device->base.pBlitVS);
+    if (SUCCEEDED(hr)) {
+        hr = ID3D11Device1_CreatePixelShader(
+            device->base.pDev1, g_tritonBlitPS, sizeof(g_tritonBlitPS), NULL, &device->base.pBlitPS);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_SAMPLER_DESC sd = {0};
+        sd.Filter         = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sd.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD         = D3D11_FLOAT32_MAX;
+        hr = ID3D11Device1_CreateSamplerState(device->base.pDev1, &sd, &device->base.pBlitSampler);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_BUFFER_DESC bd = {0};
+        bd.ByteWidth      = 16;
+        bd.Usage          = D3D11_USAGE_DEFAULT;
+        bd.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
+        hr = ID3D11Device1_CreateBuffer(device->base.pDev1, &bd, NULL, &device->base.pBlitCB);
+    }
+
+    if (FAILED(hr)) {
+        A740_ERR("Blt: failed to initialize GPU stretch/convert blit rig hr=0x%08lx", (unsigned long)hr);
+        if (device->base.pBlitVS)      { ID3D11VertexShader_Release(device->base.pBlitVS);      device->base.pBlitVS = NULL; }
+        if (device->base.pBlitPS)      { ID3D11PixelShader_Release(device->base.pBlitPS);       device->base.pBlitPS = NULL; }
+        if (device->base.pBlitSampler) { ID3D11SamplerState_Release(device->base.pBlitSampler); device->base.pBlitSampler = NULL; }
+        if (device->base.pBlitCB)      { ID3D11Buffer_Release(device->base.pBlitCB);            device->base.pBlitCB = NULL; }
+        device->base.blitInitFailed = TRUE;
+        return false;
+    }
+    return true;
+}
+
+static HRESULT a740_dxgi_blt_stretch(
+    A740D11Device *device,
+    A740D11Resource *dst, UINT dst_sub,
+    A740D11Resource *src, UINT src_sub,
+    const DXGI_DDI_ARG_BLT1 *pArgs)
+{
+    if (!a740_ensure_blit_rig_locked(device))
+        return E_FAIL;
+
+    UINT src_mip = src->base.MipLevels ? (src_sub % src->base.MipLevels) : 0u;
+    UINT src_arr = src->base.MipLevels ? (src_sub / src->base.MipLevels) : 0u;
+    UINT dst_mip = dst->base.MipLevels ? (dst_sub % dst->base.MipLevels) : 0u;
+    UINT dst_arr = dst->base.MipLevels ? (dst_sub / dst->base.MipLevels) : 0u;
+
+    UINT src_w = src->base.Width  >> src_mip; if (!src_w) src_w = 1;
+    UINT src_h = src->base.Height >> src_mip; if (!src_h) src_h = 1;
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {0};
+    srvd.Format = a740_make_view_format(src->base.Format);
+    if (src->base.ArraySize > 1u) {
+        srvd.ViewDimension                  = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        srvd.Texture2DArray.MostDetailedMip = src_mip;
+        srvd.Texture2DArray.MipLevels       = 1;
+        srvd.Texture2DArray.FirstArraySlice = src_arr;
+        srvd.Texture2DArray.ArraySize       = 1;
+    } else {
+        srvd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvd.Texture2D.MostDetailedMip = src_mip;
+        srvd.Texture2D.MipLevels       = 1;
+    }
+
+    D3D11_RENDER_TARGET_VIEW_DESC rtvd = {0};
+    rtvd.Format = a740_make_view_format(dst->base.Format);
+    if (dst->base.ArraySize > 1u) {
+        rtvd.ViewDimension                  = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+        rtvd.Texture2DArray.MipSlice        = dst_mip;
+        rtvd.Texture2DArray.FirstArraySlice = dst_arr;
+        rtvd.Texture2DArray.ArraySize       = 1;
+    } else {
+        rtvd.ViewDimension      = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rtvd.Texture2D.MipSlice = dst_mip;
+    }
+
+    ID3D11ShaderResourceView *srv = NULL;
+    ID3D11RenderTargetView *rtv = NULL;
+    HRESULT hr = ID3D11Device1_CreateShaderResourceView(device->base.pDev1, src->base.pResource, &srvd, &srv);
+    if (FAILED(hr) || !srv)
+        return FAILED(hr) ? hr : E_FAIL;
+    hr = ID3D11Device1_CreateRenderTargetView(device->base.pDev1, dst->base.pResource, &rtvd, &rtv);
+    if (FAILED(hr) || !rtv) {
+        ID3D11ShaderResourceView_Release(srv);
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    ID3D11DeviceContext1 *ctx = device->base.pCtx1;
+
+    /* Save full pipeline state so app/DWM rendering state is completely undisturbed */
+    ID3D11VertexShader *old_vs = NULL;   ID3D11PixelShader *old_ps = NULL;
+    ID3D11GeometryShader *old_gs = NULL; ID3D11HullShader *old_hs = NULL;
+    ID3D11DomainShader *old_ds = NULL;   ID3D11InputLayout *old_il = NULL;
+    ID3D11RenderTargetView *old_rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {0};
+    ID3D11DepthStencilView *old_dsv = NULL;
+    ID3D11ShaderResourceView *old_srv0 = NULL;
+    ID3D11SamplerState *old_smp0 = NULL;
+    ID3D11Buffer *old_cb0 = NULL;
+    UINT old_cb0_first = 0, old_cb0_num = 4096;
+    ID3D11BlendState *old_bs = NULL; FLOAT old_bf[4] = {0}; UINT old_sm = 0xFFFFFFFFu;
+    ID3D11DepthStencilState *old_dss = NULL; UINT old_sref = 0;
+    ID3D11RasterizerState *old_rs = NULL;
+    D3D11_PRIMITIVE_TOPOLOGY old_topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D11_VIEWPORT old_vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    UINT old_vp_cnt = ARRAY_SIZE(old_vps);
+
+    ID3D11DeviceContext1_VSGetShader(ctx, &old_vs, NULL, NULL);
+    ID3D11DeviceContext1_PSGetShader(ctx, &old_ps, NULL, NULL);
+    ID3D11DeviceContext1_GSGetShader(ctx, &old_gs, NULL, NULL);
+    ID3D11DeviceContext1_HSGetShader(ctx, &old_hs, NULL, NULL);
+    ID3D11DeviceContext1_DSGetShader(ctx, &old_ds, NULL, NULL);
+    ID3D11DeviceContext1_IAGetInputLayout(ctx, &old_il);
+    ID3D11DeviceContext1_IAGetPrimitiveTopology(ctx, &old_topo);
+    ID3D11DeviceContext1_OMGetRenderTargets(ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs, &old_dsv);
+    ID3D11DeviceContext1_OMGetBlendState(ctx, &old_bs, old_bf, &old_sm);
+    ID3D11DeviceContext1_OMGetDepthStencilState(ctx, &old_dss, &old_sref);
+    ID3D11DeviceContext1_RSGetState(ctx, &old_rs);
+    ID3D11DeviceContext1_RSGetViewports(ctx, &old_vp_cnt, old_vps);
+    ID3D11DeviceContext1_PSGetShaderResources(ctx, 0, 1, &old_srv0);
+    ID3D11DeviceContext1_PSGetSamplers(ctx, 0, 1, &old_smp0);
+    ID3D11DeviceContext1_PSGetConstantBuffers1(ctx, 0, 1, &old_cb0, &old_cb0_first, &old_cb0_num);
+
+    float st[4] = {
+        (float)(pArgs->SrcRight  - pArgs->SrcLeft) / (float)src_w,
+        (float)(pArgs->SrcBottom - pArgs->SrcTop)  / (float)src_h,
+        (float)pArgs->SrcLeft / (float)src_w,
+        (float)pArgs->SrcTop  / (float)src_h,
+    };
+    ID3D11DeviceContext1_UpdateSubresource(ctx, (ID3D11Resource *)device->base.pBlitCB, 0, NULL, st, 0, 0);
+
+    D3D11_VIEWPORT vp = {
+        .TopLeftX = (float)pArgs->DstLeft,
+        .TopLeftY = (float)pArgs->DstTop,
+        .Width    = (float)(pArgs->DstRight  - pArgs->DstLeft),
+        .Height   = (float)(pArgs->DstBottom - pArgs->DstTop),
+        .MinDepth = 0.0f,
+        .MaxDepth = 1.0f,
+    };
+
+    ID3D11DeviceContext1_OMSetRenderTargets(ctx, 1, &rtv, NULL);
+    ID3D11DeviceContext1_OMSetBlendState(ctx, NULL, NULL, 0xFFFFFFFFu);
+    ID3D11DeviceContext1_OMSetDepthStencilState(ctx, NULL, 0);
+    ID3D11DeviceContext1_RSSetState(ctx, NULL);
+    ID3D11DeviceContext1_RSSetViewports(ctx, 1, &vp);
+    ID3D11DeviceContext1_IASetInputLayout(ctx, NULL);
+    ID3D11DeviceContext1_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D11DeviceContext1_VSSetShader(ctx, device->base.pBlitVS, NULL, 0);
+    ID3D11DeviceContext1_PSSetShader(ctx, device->base.pBlitPS, NULL, 0);
+    ID3D11DeviceContext1_GSSetShader(ctx, NULL, NULL, 0);
+    ID3D11DeviceContext1_HSSetShader(ctx, NULL, NULL, 0);
+    ID3D11DeviceContext1_DSSetShader(ctx, NULL, NULL, 0);
+    ID3D11DeviceContext1_PSSetShaderResources(ctx, 0, 1, &srv);
+    ID3D11DeviceContext1_PSSetSamplers(ctx, 0, 1, &device->base.pBlitSampler);
+    ID3D11DeviceContext1_PSSetConstantBuffers(ctx, 0, 1, &device->base.pBlitCB);
+    ID3D11DeviceContext1_Draw(ctx, 3, 0);
+
+    /* Unbind our temporary SRV before restoring caller state */
+    ID3D11ShaderResourceView *null_srv = NULL;
+    ID3D11DeviceContext1_PSSetShaderResources(ctx, 0, 1, &null_srv);
+
+    /* Restore caller state */
+    ID3D11DeviceContext1_PSSetConstantBuffers1(ctx, 0, 1, &old_cb0, &old_cb0_first, &old_cb0_num);
+    ID3D11DeviceContext1_PSSetSamplers(ctx, 0, 1, &old_smp0);
+    ID3D11DeviceContext1_PSSetShaderResources(ctx, 0, 1, &old_srv0);
+    ID3D11DeviceContext1_RSSetViewports(ctx, old_vp_cnt, old_vps);
+    ID3D11DeviceContext1_RSSetState(ctx, old_rs);
+    ID3D11DeviceContext1_OMSetDepthStencilState(ctx, old_dss, old_sref);
+    ID3D11DeviceContext1_OMSetBlendState(ctx, old_bs, old_bf, old_sm);
+    ID3D11DeviceContext1_OMSetRenderTargets(ctx, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, old_rtvs, old_dsv);
+    ID3D11DeviceContext1_IASetPrimitiveTopology(ctx, old_topo);
+    ID3D11DeviceContext1_IASetInputLayout(ctx, old_il);
+    ID3D11DeviceContext1_DSSetShader(ctx, old_ds, NULL, 0);
+    ID3D11DeviceContext1_HSSetShader(ctx, old_hs, NULL, 0);
+    ID3D11DeviceContext1_GSSetShader(ctx, old_gs, NULL, 0);
+    ID3D11DeviceContext1_PSSetShader(ctx, old_ps, NULL, 0);
+    ID3D11DeviceContext1_VSSetShader(ctx, old_vs, NULL, 0);
+
+    if (old_cb0)  ID3D11Buffer_Release(old_cb0);
+    if (old_smp0) ID3D11SamplerState_Release(old_smp0);
+    if (old_srv0) ID3D11ShaderResourceView_Release(old_srv0);
+    if (old_rs)   ID3D11RasterizerState_Release(old_rs);
+    if (old_dss)  ID3D11DepthStencilState_Release(old_dss);
+    if (old_bs)   ID3D11BlendState_Release(old_bs);
+    if (old_dsv)  ID3D11DepthStencilView_Release(old_dsv);
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
+        if (old_rtvs[i]) ID3D11RenderTargetView_Release(old_rtvs[i]);
+    }
+    if (old_il) ID3D11InputLayout_Release(old_il);
+    if (old_ds) ID3D11DomainShader_Release(old_ds);
+    if (old_hs) ID3D11HullShader_Release(old_hs);
+    if (old_gs) ID3D11GeometryShader_Release(old_gs);
+    if (old_ps) ID3D11PixelShader_Release(old_ps);
+    if (old_vs) ID3D11VertexShader_Release(old_vs);
+
+    ID3D11RenderTargetView_Release(rtv);
+    ID3D11ShaderResourceView_Release(srv);
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
+    if (!pArgs || !pArgs->hDevice || !pArgs->hDstResource || !pArgs->hSrcResource) {
+        A740_ERR("Blt1: E_INVALIDARG (pArgs=%p)", (void *)pArgs);
+        return E_INVALIDARG;
+    }
+
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+    A740D11Resource *dst  = (A740D11Resource *)(uintptr_t)pArgs->hDstResource;
+    A740D11Resource *src  = (A740D11Resource *)(uintptr_t)pArgs->hSrcResource;
+    A740_INFO("Blt1: src=%p(%ux%u fmt=%u) dst=%p(%ux%u fmt=%u) fl=0x%x",
+              (void *)src, src->base.Width, src->base.Height, (unsigned)src->base.Format,
+              (void *)dst, dst->base.Width, dst->base.Height, (unsigned)dst->base.Format,
+              (unsigned)pArgs->Flags.Value);
+    if (!dst->base.pResource || !src->base.pResource) {
+        A740_ERR("Blt1: missing pResource (src=%p dst=%p)",
+                 (void *)src->base.pResource, (void *)dst->base.pResource);
+        return E_INVALIDARG;
+    }
+
+    InterlockedIncrement(&device->base.presentInFlight);
+
+    if (device->base.presentLockInit)
+        EnterCriticalSection(&device->base.presentLock);
+
+    if (pArgs->Flags.Resolve) {
+        ID3D11DeviceContext1_ResolveSubresource(
+            device->base.pCtx1,
+            dst->base.pResource, pArgs->DstSubresource,
+            src->base.pResource, pArgs->SrcSubresource,
+            dst->base.Format);
+    } else {
+        UINT src_w = (pArgs->SrcRight  > pArgs->SrcLeft) ? (pArgs->SrcRight  - pArgs->SrcLeft) : 0u;
+        UINT src_h = (pArgs->SrcBottom > pArgs->SrcTop)  ? (pArgs->SrcBottom - pArgs->SrcTop)  : 0u;
+        UINT dst_w = (pArgs->DstRight  > pArgs->DstLeft) ? (pArgs->DstRight  - pArgs->DstLeft) : 0u;
+        UINT dst_h = (pArgs->DstBottom > pArgs->DstTop)  ? (pArgs->DstBottom - pArgs->DstTop)  : 0u;
+
+        bool need_shader = (pArgs->Flags.Stretch || pArgs->Flags.Convert ||
+                            src_w != dst_w || src_h != dst_h ||
+                            src->base.Format != dst->base.Format);
+
+        bool done = false;
+        if (need_shader && src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {
+            if (SUCCEEDED(a740_dxgi_blt_stretch(device, dst, pArgs->DstSubresource,
+                                                src, pArgs->SrcSubresource, pArgs))) {
+                done = true;
+            }
+        }
+        if (!done && src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {
+            UINT cw = src_w < dst_w ? src_w : dst_w;
+            UINT ch = src_h < dst_h ? src_h : dst_h;
+            D3D11_BOX src_box = {
+                .left   = pArgs->SrcLeft,
+                .top    = pArgs->SrcTop,
+                .front  = 0,
+                .right  = pArgs->SrcLeft + cw,
+                .bottom = pArgs->SrcTop  + ch,
+                .back   = 1,
+            };
+            ID3D11DeviceContext1_CopySubresourceRegion(
+                device->base.pCtx1,
+                dst->base.pResource, pArgs->DstSubresource,
+                pArgs->DstLeft, pArgs->DstTop, 0,
+                src->base.pResource, pArgs->SrcSubresource, &src_box);
+        }
+    }
+
+    if (device->base.presentLockInit)
+        LeaveCriticalSection(&device->base.presentLock);
+
+    HRESULT hr = S_OK;
+    if (pArgs->Flags.Present || dst->base.IsShared)
+        hr = a740_sync_gpu_done(device);
+
+    InterlockedDecrement(&device->base.presentInFlight);
+    return hr;
+}
+
+HRESULT APIENTRY a740_dxgi_blt(DXGI_DDI_ARG_BLT *pArgs) {
+    if (!pArgs || !pArgs->hSrcResource)
+        return E_INVALIDARG;
+    A740D11Resource *src = (A740D11Resource *)(uintptr_t)pArgs->hSrcResource;
+    DXGI_DDI_ARG_BLT1 args1 = {
+        .hDevice        = pArgs->hDevice,
+        .hDstResource   = pArgs->hDstResource,
+        .DstSubresource = pArgs->DstSubresource,
+        .DstLeft        = pArgs->DstLeft,
+        .DstTop         = pArgs->DstTop,
+        .DstRight       = pArgs->DstRight,
+        .DstBottom      = pArgs->DstBottom,
+        .hSrcResource   = pArgs->hSrcResource,
+        .SrcSubresource = pArgs->SrcSubresource,
+        .SrcLeft        = 0,
+        .SrcTop         = 0,
+        .SrcRight       = src->base.Width,
+        .SrcBottom      = src->base.Height,
+        .Flags          = pArgs->Flags,
+        .Rotate         = pArgs->Rotate,
+    };
+    return a740_dxgi_blt1(&args1);
+}
+
+/* =========================================================================
+ * Other DXGI DDI Callbacks
+ * ========================================================================= */
+HRESULT APIENTRY a740_dxgi_get_gamma_caps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *pArgs) {
+    if (!pArgs || !pArgs->pGammaCapabilities)
+        return E_INVALIDARG;
+    pArgs->pGammaCapabilities->ScaleAndOffsetSupported = FALSE;
+    pArgs->pGammaCapabilities->MinConvertedValue       = 0.0f;
+    pArgs->pGammaCapabilities->MaxConvertedValue       = 1.0f;
+    pArgs->pGammaCapabilities->NumGammaControlPoints   = 17;
+    for (UINT i = 0; i < 17; i++)
+        pArgs->pGammaCapabilities->ControlPointPositions[i] = (float)i / 16.0f;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_set_display_mode(DXGI_DDI_ARG_SETDISPLAYMODE *pArgs) {
+    if (!pArgs || !pArgs->hDevice || !pArgs->hResource) {
+        A740_ERR("SetDisplayMode: E_INVALIDARG");
+        return E_INVALIDARG;
+    }
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+    A740D11Resource *res  = (A740D11Resource *)(uintptr_t)pArgs->hResource;
+    A740_INFO("SetDisplayMode: res=%p alloc=0x%x %ux%u",
+              (void *)res, (unsigned)res->base.hKMAllocation, res->base.Width, res->base.Height);
+    if (!res->base.hKMAllocation || !device->base.KTCallbacks.pfnSetDisplayModeCb)
+        return S_OK;
+
+    D3DDDICB_SETDISPLAYMODE dm = {0};
+    dm.hPrimaryAllocation = res->base.hKMAllocation;
+    HRESULT hr = device->base.KTCallbacks.pfnSetDisplayModeCb(device->base.hRTDevice.handle, &dm);
+    if (FAILED(hr))
+        A740_ERR("SetDisplayModeCb failed hr=0x%08lx alloc=0x%x", (unsigned long)hr, (unsigned)dm.hPrimaryAllocation);
+    return hr;
+}
+
+HRESULT APIENTRY a740_dxgi_set_resource_priority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *pArgs) {
+    (void)pArgs;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_query_resource_residency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *pArgs) {
+    if (!pArgs || !pArgs->hDevice)
+        return E_INVALIDARG;
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+    HRESULT ret = S_OK;
+
+    for (UINT i = 0; i < pArgs->Resources; i++) {
+        A740D11Resource *res = (A740D11Resource *)(uintptr_t)pArgs->pResources[i];
+        if (!res || res->base.hKMAllocation == 0 || !device->base.KTCallbacks.pfnQueryResidencyCb) {
+            pArgs->pStatus[i] = DXGI_DDI_RESIDENCY_FULLY_RESIDENT;
+            continue;
+        }
+        D3DDDI_RESIDENCYSTATUS st = D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY;
+        D3DDDICB_QUERYRESIDENCY q = {
+            .NumAllocations   = 1,
+            .HandleList       = &res->base.hKMAllocation,
+            .pResidencyStatus = &st,
+        };
+        HRESULT hr = device->base.KTCallbacks.pfnQueryResidencyCb(device->base.hRTDevice.handle, &q);
+        if (FAILED(hr))
+            return hr;
+        switch (st) {
+            case D3DDDI_RESIDENCYSTATUS_RESIDENTINGPUMEMORY:
+                pArgs->pStatus[i] = DXGI_DDI_RESIDENCY_FULLY_RESIDENT;
+                break;
+            case D3DDDI_RESIDENCYSTATUS_RESIDENTINSHAREDMEMORY:
+                pArgs->pStatus[i] = DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY;
+                break;
+            default:
+                pArgs->pStatus[i] = DXGI_DDI_RESIDENCY_EVICTED_TO_DISK;
+                break;
+        }
+    }
+    return ret;
+}
+
+HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArgs) {
+    if (!pArgs || !pArgs->hDevice || pArgs->Resources <= 1u)
+        return S_OK;
+
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+    device->base.lastFlipChainLength = pArgs->Resources;
+
+    A740D11Resource first = *(A740D11Resource *)(uintptr_t)pArgs->pResources[0];
+    for (UINT i = 0; i + 1u < pArgs->Resources; i++) {
+        A740D11Resource *curr = (A740D11Resource *)(uintptr_t)pArgs->pResources[i];
+        A740D11Resource *next = (A740D11Resource *)(uintptr_t)pArgs->pResources[i + 1u];
+        D3D10DDI_HRTRESOURCE rt = curr->base.hRTResource;
+        TRITON_VIEWLINK *views  = curr->base.pViewList;
+        *curr = *next;
+        curr->base.hRTResource = rt;
+        curr->base.pViewList   = views;
+    }
+    A740D11Resource *last = (A740D11Resource *)(uintptr_t)pArgs->pResources[pArgs->Resources - 1u];
+    D3D10DDI_HRTRESOURCE rt = last->base.hRTResource;
+    TRITON_VIEWLINK *views  = last->base.pViewList;
+    *last = first;
+    last->base.hRTResource = rt;
+    last->base.pViewList   = views;
+
+    for (UINT i = 0; i < pArgs->Resources; i++) {
+        A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pResources[i];
+        tritonResourceRecreateViews(&device->base, &r->base);
+    }
+
+    if (device->base.pUMCallbacks) {
+        device->base.pUMCallbacks->pfnStateVsSrvCb(device->base.hRTCoreLayer, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+        device->base.pUMCallbacks->pfnStateGsSrvCb(device->base.hRTCoreLayer, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+        device->base.pUMCallbacks->pfnStatePsSrvCb(device->base.hRTCoreLayer, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+        if (device->base.uIfVersion >= D3D11_0_DDI_INTERFACE_VERSION) {
+            device->base.pUMCallbacks->pfnStateHsSrvCb(device->base.hRTCoreLayer, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+            device->base.pUMCallbacks->pfnStateDsSrvCb(device->base.hRTCoreLayer, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+            device->base.pUMCallbacks->pfnStateCsSrvCb(device->base.hRTCoreLayer, 0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+            device->base.pUMCallbacks->pfnStateCsUavCb(device->base.hRTCoreLayer, 0, D3D11_PS_CS_UAV_REGISTER_COUNT);
+        }
+        device->base.pUMCallbacks->pfnStateOmRenderTargetsCb(device->base.hRTCoreLayer);
+    }
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_resolve_shared_resource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *pArgs) {
+    if (!pArgs || !pArgs->hDevice)
+        return E_INVALIDARG;
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+    if (device && device->base.pDev1) {
+        if (FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            device->base.presentFenceDisabled = TRUE;
+            tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
+            return D3DDDIERR_DEVICEREMOVED;
+        }
+        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
+            device->base.pCtx1) {
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        }
+        return a740_sync_gpu_done(device);
+    }
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_offer_resources(DXGI_DDI_ARG_OFFERRESOURCES *pArgs) {
+    (void)pArgs;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_offer_resources1(DXGI_DDI_ARG_OFFERRESOURCES1 *pArgs) {
+    (void)pArgs;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_reclaim_resources(DXGI_DDI_ARG_RECLAIMRESOURCES *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    for (UINT i = 0; i < pArgs->Resources; i++) {
+        if (pArgs->pDiscarded)
+            pArgs->pDiscarded[i] = FALSE;
+    }
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_reclaim_resources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    for (UINT i = 0; i < pArgs->Resources; i++) {
+        if (pArgs->pResults)
+            pArgs->pResults[i] = D3DDDI_RECLAIM_RESULT_OK;
+    }
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_check_present_duration_support(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    pArgs->ClosestSmallerDuration = 0u;
+    pArgs->ClosestLargerDuration  = 0u;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_trim_residency_set(DXGI_DDI_ARG_TRIMRESIDENCYSET *pArgs) {
+    (void)pArgs;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_check_mpo_colorspace_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    pArgs->Supported = FALSE;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_get_mpo_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    memset(&pArgs->MultiplaneOverlayCaps, 0, sizeof(pArgs->MultiplaneOverlayCaps));
+    pArgs->MultiplaneOverlayCaps.MaxPlanes           = 1u;
+    pArgs->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_get_mpo_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    memset(&pArgs->MultiplaneOverlayGroupCaps, 0, sizeof(pArgs->MultiplaneOverlayGroupCaps));
+    pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
+    pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
+    pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 1.0f;
+    pArgs->MultiplaneOverlayGroupCaps.OverlayCaps      = DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_get_mpo_filter_range(void *pArgs) {
+    (void)pArgs;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_check_mpo_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT *pArgs) {
+    if (!pArgs)
+        return E_INVALIDARG;
+    pArgs->Supported = FALSE;
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pArgs) {
+    if (!pArgs || !pArgs->hDevice)
+        return E_INVALIDARG;
+    A740_INFO("PresentMPO: planes=%u fl=0x%x int=%u",
+              pArgs->PresentPlaneCount, (unsigned)pArgs->Flags.Value, (unsigned)pArgs->FlipInterval);
+    for (UINT i = 0; i < pArgs->PresentPlaneCount && pArgs->pPresentPlanes; i++) {
+        if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+            DXGI_DDI_ARG_PRESENT p0 = {0};
+            p0.hDevice             = pArgs->hDevice;
+            p0.hSurfaceToPresent   = pArgs->pPresentPlanes[i].hResource;
+            p0.SrcSubResourceIndex = pArgs->pPresentPlanes[i].SubResourceIndex;
+            p0.pDXGIContext        = pArgs->pDXGIContext;
+            p0.Flags               = pArgs->Flags;
+            p0.FlipInterval        = pArgs->FlipInterval;
+            return a740_dxgi_present(&p0);
+        }
+    }
+    return S_OK;
+}
+
+HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *pArgs) {
+    if (!pArgs || !pArgs->hDevice)
+        return E_INVALIDARG;
+    A740_INFO("PresentMPO1: planes=%u fl=0x%x int=%u",
+              pArgs->PresentPlaneCount, (unsigned)pArgs->Flags.Value, (unsigned)pArgs->FlipInterval);
+    for (UINT i = 0; i < pArgs->PresentPlaneCount && pArgs->pPresentPlanes; i++) {
+        if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+            DXGI_DDI_ARG_PRESENT p0 = {0};
+            p0.hDevice             = pArgs->hDevice;
+            p0.hSurfaceToPresent   = pArgs->pPresentPlanes[i].hResource;
+            p0.SrcSubResourceIndex = pArgs->pPresentPlanes[i].SubResourceIndex;
+            p0.pDXGIContext        = pArgs->pDXGIContext;
+            p0.Flags               = pArgs->Flags;
+            p0.FlipInterval        = pArgs->FlipInterval;
+            return a740_dxgi_present(&p0);
+        }
+    }
+    return S_OK;
+}

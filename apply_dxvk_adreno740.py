@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""
+Surgical patches applied to anonymix007/dxvk (branch: umd) for Adreno 740 WDDM D3D11 UMD:
+  1. Add DXGI_FORMAT_P010 and DXGI_FORMAT_P016 to D3D11VideoProcessorView::IsYCbCrFormat()
+     so 10-bit HDR HEVC Main10 / VP9 Profile 2 / AV1 10-bit hardware decode surfaces use
+     DXVK's GPU YCbCr->RGB color matrix instead of being treated as raw RGB.
+  2. External KMD-managed VkImage import in D3D11CommonTexture:
+     - Honor A740_DXVK_IMPORT_LINEAR (0x40000000) -> VK_IMAGE_TILING_LINEAR
+     - Honor A740_DXVK_IMPORT_OPENED (0x20000000) -> initialLayout = VK_IMAGE_LAYOUT_GENERAL
+       so consumer processes (e.g. dwm.exe) never discard producer-written shared atlases
+       via UNDEFINED -> GENERAL transitions
+     - Keep imageInfo.shared = true and imageInfo.layout = VK_IMAGE_LAYOUT_GENERAL while
+       setting sharing.mode = None (skipping duplicate ExportImageInfo / DxvkKeyedMutex)
+     - Skip redundant CheckImageSupport throw for already-created external VkImages
+  3. Default dxvk.tilerMode (preferRenderPassOps / GpRenderPassSecondaryCmd) to false on
+     Mesa Turnip while preserving preferCachedMemory = true and DXVK_CONFIG override,
+     avoiding secondary-command-buffer renderArea trimming & hoisted clear glitches on
+     Direct2D/WinUI partial-rect virtual surface atlases.
+  4. Fix upstream dxbc-spirv eMinF10 handling in SignatureEntry::getScalarType() and
+     ir_utils/ir_disasm: normalize eMinF10 (min2_8f, used by Windows Direct2D d2d1.dll
+     ISG1/OSG1 signatures) to eF32 alongside eMinF16 so LowerMin16Pass never emits
+     illegal 16-bit OpTypeFloat(16) Input/Output variables without StorageInputOutput16
+     on GPUs with shaderFloat16=1 and storageInputOutput16=0 (such as Mesa Turnip).
+"""
+import sys
+from pathlib import Path
+
+
+def replace_once(path: Path, old: str, new: str, label: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    if new in text:
+        print(f"  [already applied] {label}")
+        return
+    if old not in text:
+        raise RuntimeError(f"Patch anchor not found for: {label} in {path}")
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    print(f"  [ok] {label}")
+
+
+def main() -> None:
+    if len(sys.argv) != 2:
+        raise SystemExit(f"Usage: {sys.argv[0]} <dxvk-root>")
+    root = Path(sys.argv[1])
+
+    # 1. Enable GPU YCbCr -> RGB matrix for 10-bit P010 / 16-bit P016 video surfaces
+    replace_once(
+        root / "src/d3d11/d3d11_video.cpp",
+        "  bool D3D11VideoProcessorView::IsYCbCrFormat(DXGI_FORMAT Format) {\n"
+        "    static const std::array<DXGI_FORMAT, 3> s_formats = {{\n"
+        "      DXGI_FORMAT_NV12,\n"
+        "      DXGI_FORMAT_YUY2,\n"
+        "      DXGI_FORMAT_AYUV,\n"
+        "    }};\n",
+        "  bool D3D11VideoProcessorView::IsYCbCrFormat(DXGI_FORMAT Format) {\n"
+        "    static const std::array<DXGI_FORMAT, 5> s_formats = {{\n"
+        "      DXGI_FORMAT_NV12,\n"
+        "      DXGI_FORMAT_P010,\n"
+        "      DXGI_FORMAT_P016,\n"
+        "      DXGI_FORMAT_YUY2,\n"
+        "      DXGI_FORMAT_AYUV,\n"
+        "    }};\n",
+        "d3d11_video.cpp: treat P010 & P016 as YCbCr in GPU VideoProcessor",
+    )
+
+    # 2a. External VkImage tiling / initialLayout / sharing handling in D3D11CommonTexture
+    replace_once(
+        root / "src/d3d11/d3d11_texture.cpp",
+        "  : m_interface(pInterface), m_device(pDevice), m_dimension(Dimension), m_desc(*pDesc),\n"
+        "    m_11on12(p11on12Info ? *p11on12Info : D3D11_ON_12_RESOURCE_INFO()), m_dxgiUsage(DxgiUsage) {\n",
+        "  : m_interface(pInterface), m_device(pDevice), m_dimension(Dimension), m_desc(*pDesc),\n"
+        "    m_11on12(p11on12Info ? *p11on12Info : D3D11_ON_12_RESOURCE_INFO()),\n"
+        "    m_dxgiUsage(DxgiUsage & ~0x60000000u) {\n",
+        "d3d11_texture.cpp: mask Adreno740 import hint bits out of m_dxgiUsage",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_texture.cpp",
+        "    imageInfo.tiling          = VK_IMAGE_TILING_OPTIMAL;\n"
+        "    imageInfo.layout          = VK_IMAGE_LAYOUT_GENERAL;\n"
+        "    imageInfo.initialLayout   = VK_IMAGE_LAYOUT_UNDEFINED;\n"
+        "    imageInfo.shared          = vkImage != VK_NULL_HANDLE;\n"
+        "\n"
+        "    // Normalise hSharedhandle to INVALID_HANDLE_VALUE to allow passing in nullptr\n"
+        "    if (hSharedHandle == nullptr)\n"
+        "      hSharedHandle = INVALID_HANDLE_VALUE;\n"
+        "\n"
+        "    const auto sharingFlags = D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;\n"
+        "\n"
+        "    if (m_desc.MiscFlags & sharingFlags) {\n",
+        "    const bool extLinear = (vkImage != VK_NULL_HANDLE) && ((DxgiUsage & 0x40000000u) != 0u);\n"
+        "    const bool extOpened = (vkImage != VK_NULL_HANDLE) && ((DxgiUsage & 0x20000000u) != 0u);\n"
+        "    imageInfo.tiling          = extLinear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;\n"
+        "    imageInfo.layout          = VK_IMAGE_LAYOUT_GENERAL;\n"
+        "    imageInfo.initialLayout   = extOpened ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;\n"
+        "    imageInfo.shared          = vkImage != VK_NULL_HANDLE;\n"
+        "\n"
+        "    // Normalise hSharedhandle to INVALID_HANDLE_VALUE to allow passing in nullptr\n"
+        "    if (hSharedHandle == nullptr)\n"
+        "      hSharedHandle = INVALID_HANDLE_VALUE;\n"
+        "\n"
+        "    const auto sharingFlags = D3D11_RESOURCE_MISC_SHARED|D3D11_RESOURCE_MISC_SHARED_NTHANDLE|D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;\n"
+        "\n"
+        "    if (vkImage == VK_NULL_HANDLE && (m_desc.MiscFlags & sharingFlags)) {\n",
+        "d3d11_texture.cpp: preserve tiling & GENERAL initialLayout on external KMD VkImage",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_texture.cpp",
+        "    // Some image formats (i.e. the R32G32B32 ones) are\n"
+        "    // only supported with linear tiling on most GPUs\n"
+        "    if (!CheckImageSupport(&imageInfo, VK_IMAGE_TILING_OPTIMAL))\n"
+        "      imageInfo.tiling = VK_IMAGE_TILING_LINEAR;\n",
+        "    // Some image formats (i.e. the R32G32B32 ones) are\n"
+        "    // only supported with linear tiling on most GPUs\n"
+        "    if (vkImage == VK_NULL_HANDLE && !CheckImageSupport(&imageInfo, VK_IMAGE_TILING_OPTIMAL))\n"
+        "      imageInfo.tiling = VK_IMAGE_TILING_LINEAR;\n",
+        "d3d11_texture.cpp: do not override external VkImage tiling",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_texture.cpp",
+        "    // We must keep LINEAR images in GENERAL layout, but we\n"
+        "    // can choose a better layout for the image based on how\n"
+        "    // it is going to be used by the game.\n"
+        "    if (imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane && imageInfo.sharing.mode == DxvkSharedHandleMode::None)\n"
+        "      imageInfo.layout = OptimizeLayout(imageInfo.usage);\n"
+        "\n"
+        "    // Check if we can actually create the image\n"
+        "    if (!CheckImageSupport(&imageInfo, imageInfo.tiling)) {\n",
+        "    // We must keep LINEAR and shared/external images in GENERAL layout, but we\n"
+        "    // can choose a better layout for private OPTIMAL images.\n"
+        "    if (imageInfo.tiling == VK_IMAGE_TILING_OPTIMAL && !isMultiPlane && !imageInfo.shared && imageInfo.sharing.mode == DxvkSharedHandleMode::None)\n"
+        "      imageInfo.layout = OptimizeLayout(imageInfo.usage);\n"
+        "\n"
+        "    // Check if we can actually create the image (external VkImage is already created)\n"
+        "    if (vkImage == VK_NULL_HANDLE && !CheckImageSupport(&imageInfo, imageInfo.tiling)) {\n",
+        "d3d11_texture.cpp: keep shared external images in GENERAL and skip redundant support throw",
+    )
+
+    # 3. Disable GpRenderPassSecondaryCmd (preferRenderPassOps) by default on Turnip while
+    #    preserving preferCachedMemory for UMA and allowing DXVK_CONFIG="dxvk.tilerMode = True".
+    replace_once(
+        root / "src/dxvk/dxvk_device.cpp",
+        "    bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)\n"
+        "                  || m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)\n",
+        "    bool isTurnip = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP);\n"
+        "    bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)\n",
+        "dxvk_device.cpp: default tilerMode off on Turnip for D2D/WinUI render-pass stability",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_device.cpp",
+        "    applyTristate(tilerMode, m_options.tilerMode);\n"
+        "    hints.preferRenderPassOps = tilerMode;\n"
+        "    hints.preferCachedMemory = tilerMode;\n",
+        "    applyTristate(tilerMode, m_options.tilerMode);\n"
+        "    hints.preferRenderPassOps = tilerMode;\n"
+        "    hints.preferCachedMemory = tilerMode || isTurnip;\n",
+        "dxvk_device.cpp: keep preferCachedMemory enabled on Turnip UMA",
+    )
+
+    # 4. Normalize eMinF10 alongside eMinF16 in dxbc-spirv signature & IR utilities so
+    #    Direct2D min2_8f stage I/O never lowers to illegal 16-bit Input/Output variables
+    #    without VK_KHR_16bit_storage storageInputOutput16.
+    replace_once(
+        root / "subprojects/dxbc-spirv/dxbc/dxbc_signature.h",
+        "      case ir::ScalarType::eMinU16: return ir::ScalarType::eU32;\n"
+        "      case ir::ScalarType::eMinF16: return ir::ScalarType::eF32;\n"
+        "      default: return m_scalarType;\n",
+        "      case ir::ScalarType::eMinU16: return ir::ScalarType::eU32;\n"
+        "      case ir::ScalarType::eMinF16:\n"
+        "      case ir::ScalarType::eMinF10: return ir::ScalarType::eF32;\n"
+        "      default: return m_scalarType;\n",
+        "dxbc_signature.h: normalize eMinF10 stage I/O signature type to eF32",
+    )
+
+    replace_once(
+        root / "subprojects/dxbc-spirv/ir/ir_utils.cpp",
+        "    case ScalarType::eF16:\n"
+        "    case ScalarType::eF32:\n"
+        "    case ScalarType::eMinF16:\n"
+        "      return ScalarType::eF32;\n",
+        "    case ScalarType::eF16:\n"
+        "    case ScalarType::eF32:\n"
+        "    case ScalarType::eMinF16:\n"
+        "    case ScalarType::eMinF10:\n"
+        "      return ScalarType::eF32;\n",
+        "ir_utils.cpp: normalize eMinF10 in normalizeTypeForConsume",
+    )
+
+    replace_once(
+        root / "subprojects/dxbc-spirv/ir/ir_utils.cpp",
+        "        case ScalarType::eF16:\n"
+        "          return normalizeConstantLiteral<float16_t>(src);\n"
+        "        case ScalarType::eMinF16:\n"
+        "        case ScalarType::eF32:\n"
+        "          return normalizeConstantLiteral<float>(src);\n",
+        "        case ScalarType::eF16:\n"
+        "          return normalizeConstantLiteral<float16_t>(src);\n"
+        "        case ScalarType::eMinF16:\n"
+        "        case ScalarType::eMinF10:\n"
+        "        case ScalarType::eF32:\n"
+        "          return normalizeConstantLiteral<float>(src);\n",
+        "ir_utils.cpp: handle eMinF10 source constant literal",
+    )
+
+    replace_once(
+        root / "subprojects/dxbc-spirv/ir/ir_utils.cpp",
+        "        case ScalarType::eF16:\n"
+        "          return Operand(float16_t(normalizedFloat));\n"
+        "        case ScalarType::eMinF16:\n"
+        "        case ScalarType::eF32:\n"
+        "          return Operand(float(normalizedFloat));\n",
+        "        case ScalarType::eF16:\n"
+        "          return Operand(float16_t(normalizedFloat));\n"
+        "        case ScalarType::eMinF16:\n"
+        "        case ScalarType::eMinF10:\n"
+        "        case ScalarType::eF32:\n"
+        "          return Operand(float(normalizedFloat));\n",
+        "ir_utils.cpp: handle eMinF10 destination constant literal",
+    )
+
+    replace_once(
+        root / "subprojects/dxbc-spirv/ir/ir_utils.h",
+        "      case ScalarType::eF16:  return Operand(util::float16_t(value));\n"
+        "      case ScalarType::eMinF16:\n"
+        "      case ScalarType::eF32:  return Operand(float(value));\n",
+        "      case ScalarType::eF16:  return Operand(util::float16_t(value));\n"
+        "      case ScalarType::eMinF16:\n"
+        "      case ScalarType::eMinF10:\n"
+        "      case ScalarType::eF32:  return Operand(float(value));\n",
+        "ir_utils.h: handle eMinF10 in makeTypedConstant",
+    )
+
+    replace_once(
+        root / "subprojects/dxbc-spirv/ir/ir_disasm.cpp",
+        "      case ScalarType::eF16: stream << float(float16_t(operand)); return;\n"
+        "      case ScalarType::eMinF16:\n"
+        "      case ScalarType::eF32: stream << float(operand); return;\n",
+        "      case ScalarType::eF16: stream << float(float16_t(operand)); return;\n"
+        "      case ScalarType::eMinF16:\n"
+        "      case ScalarType::eMinF10:\n"
+        "      case ScalarType::eF32: stream << float(operand); return;\n",
+        "ir_disasm.cpp: handle eMinF10 constant disassembly",
+    )
+
+    # 5. Emulate D3D11.1 Target-Independent Rasterization (TIR) SV_Coverage bitmask expansion
+    #    when ForcedSampleCount exceeds actual Vulkan rasterizationSamples on GPUs without
+    #    mixed attachment samples / 16x MSAA (fixes Direct2D semi-transparent AA strokes and
+    #    Windows 11 Control Center icons rendering at 1/16 opacity).
+    replace_once(
+        root / "src/d3d11/d3d11_shader.h",
+        "  /** Specialization constants */\n"
+        "  struct D3D11SpecData {\n"
+        "    uint32_t sampleCount = 0u;\n"
+        "  };\n",
+        "  /** Specialization constants */\n"
+        "  struct D3D11SpecData {\n"
+        "    uint32_t sampleCount = 0u;\n"
+        "    uint32_t forcedCoverageMask = 0u;\n"
+        "  };\n",
+        "d3d11_shader.h: add forcedCoverageMask spec constant for TIR SV_Coverage emulation",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_shader.cpp",
+        "          case ir::BuiltIn::eSampleCount: {\n"
+        "            dxbc_spv_assert(specSampleCount);\n"
+        "            rewriteBuiltIn(builder, inputDef, specSampleCount);\n"
+        "          } break;\n",
+        "          case ir::BuiltIn::eSampleCount: {\n"
+        "            dxbc_spv_assert(specSampleCount);\n"
+        "            rewriteBuiltIn(builder, inputDef, specSampleCount);\n"
+        "          } break;\n"
+        "\n"
+        "          case ir::BuiltIn::eSampleMask: {\n"
+        "            if (shaderStage == ir::ShaderStage::ePixel) {\n"
+        "              ir::SsaDef specCoverageMask = builder.add(ir::Op::DclSpecConstant(\n"
+        "                ir::ScalarType::eU32, entryPoint, 1u, 0u));\n"
+        "              builder.add(ir::Op::DebugName(specCoverageMask, \"vTirCoverageMask\"));\n"
+        "              expandSampleMaskBuiltIn(builder, inputDef, specCoverageMask);\n"
+        "            }\n"
+        "          } break;\n",
+        "d3d11_shader.cpp: expand pixel shader SV_Coverage under TIR emulation spec constant",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_shader.cpp",
+        "    static void rewriteBuiltIn(dxbc_spv::ir::Builder& builder, dxbc_spv::ir::SsaDef oldDef, dxbc_spv::ir::SsaDef newDef) {\n",
+        "    static void expandSampleMaskBuiltIn(dxbc_spv::ir::Builder& builder, dxbc_spv::ir::SsaDef inputDef, dxbc_spv::ir::SsaDef specMaskDef) {\n"
+        "      using namespace dxbc_spv;\n"
+        "\n"
+        "      small_vector<ir::SsaDef, 32u> uses;\n"
+        "      builder.getUses(inputDef, uses);\n"
+        "\n"
+        "      for (auto use : uses) {\n"
+        "        const auto& useOp = builder.getOp(use);\n"
+        "\n"
+        "        if (useOp.getOpCode() == ir::OpCode::eInputLoad) {\n"
+        "          auto loadCopy = useOp;\n"
+        "          auto rawDef = builder.addBefore(use, std::move(loadCopy));\n"
+        "          auto zeroDef = builder.makeConstant(0u);\n"
+        "          auto hasMask = builder.addBefore(use, ir::Op::INe(ir::ScalarType::eBool, specMaskDef, zeroDef));\n"
+        "          auto isCovered = builder.addBefore(use, ir::Op::INe(ir::ScalarType::eBool, rawDef, zeroDef));\n"
+        "          auto expanded = builder.addBefore(use, ir::Op::Select(ir::ScalarType::eU32, isCovered, specMaskDef, zeroDef));\n"
+        "          builder.rewriteOp(use, ir::Op::Select(ir::ScalarType::eU32, hasMask, expanded, rawDef));\n"
+        "        }\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    static void rewriteBuiltIn(dxbc_spv::ir::Builder& builder, dxbc_spv::ir::SsaDef oldDef, dxbc_spv::ir::SsaDef newDef) {\n",
+        "d3d11_shader.cpp: add expandSampleMaskBuiltIn helper",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_context.cpp",
+        "  template<typename ContextType>\n"
+        "  void D3D11CommonContext<ContextType>::ApplyRasterizerSampleCount() {\n"
+        "    D3D11SpecData specData = {};\n"
+        "    specData.sampleCount = m_state.om.sampleCount;\n"
+        "\n"
+        "    if (unlikely(!specData.sampleCount)) {\n"
+        "      specData.sampleCount = m_state.rs.state\n"
+        "        ? m_state.rs.state->Desc().ForcedSampleCount\n"
+        "        : 0u;\n"
+        "\n"
+        "      if (!specData.sampleCount)\n"
+        "        specData.sampleCount = 1u;\n"
+        "    }\n"
+        "\n"
+        "    EmitCs([\n"
+        "      cSpecData = specData\n"
+        "    ] (DxvkContext* ctx) {\n"
+        "      ctx->setSpecConstants(VK_PIPELINE_BIND_POINT_GRAPHICS,\n"
+        "        0u, sizeof(cSpecData), &cSpecData);\n"
+        "    });\n"
+        "  }\n",
+        "  template<typename ContextType>\n"
+        "  void D3D11CommonContext<ContextType>::ApplyRasterizerSampleCount() {\n"
+        "    D3D11SpecData specData = {};\n"
+        "    uint32_t forcedSampleCount = m_state.rs.state\n"
+        "      ? m_state.rs.state->Desc().ForcedSampleCount\n"
+        "      : 0u;\n"
+        "    specData.sampleCount = m_state.om.sampleCount;\n"
+        "\n"
+        "    if (unlikely(!specData.sampleCount)) {\n"
+        "      specData.sampleCount = forcedSampleCount ? forcedSampleCount : 1u;\n"
+        "    }\n"
+        "\n"
+        "    if (unlikely(forcedSampleCount > 1u && forcedSampleCount <= 32u)) {\n"
+        "      const auto& dxvkDev = m_parent->GetDXVKDevice();\n"
+        "      bool hasMixed = dxvkDev->features().amdMixedAttachmentSamples\n"
+        "                   || dxvkDev->features().nvFramebufferMixedSamples;\n"
+        "      uint32_t actualSamples = m_state.om.sampleCount;\n"
+        "      if (!actualSamples || (hasMixed && forcedSampleCount > actualSamples)) {\n"
+        "        VkSampleCountFlags supported = dxvkDev->properties().core.properties.limits.framebufferNoAttachmentsSampleCounts;\n"
+        "        uint32_t clamped = forcedSampleCount;\n"
+        "        while (clamped > 1u && !(supported & clamped))\n"
+        "          clamped >>= 1u;\n"
+        "        actualSamples = clamped;\n"
+        "      }\n"
+        "      if (actualSamples == 1u && forcedSampleCount > 1u) {\n"
+        "        specData.forcedCoverageMask = (forcedSampleCount >= 32u)\n"
+        "          ? 0xffffffffu\n"
+        "          : ((1u << forcedSampleCount) - 1u);\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    EmitCs([\n"
+        "      cSpecData = specData\n"
+        "    ] (DxvkContext* ctx) {\n"
+        "      ctx->setSpecConstants(VK_PIPELINE_BIND_POINT_GRAPHICS,\n"
+        "        0u, sizeof(cSpecData) / sizeof(uint32_t), &cSpecData);\n"
+        "    });\n"
+        "  }\n",
+        "d3d11_context.cpp: populate forcedCoverageMask spec constant for emulated TIR",
+    )
+
+    print("DXVK Adreno 740 UMD patches applied cleanly.")
+
+
+if __name__ == "__main__":
+    main()

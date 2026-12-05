@@ -1,0 +1,1023 @@
+/*
+ * Adreno 740 Pure-DXVK WDDM D3D11 UMD — Zero-Copy Shared/Primary Resource Management
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * Adapted from Droid-VM/virtio-d3d11 resource.c for Adreno740.sys KMD + Turnip 27.0.
+ */
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "a740_d11_common.h"
+#include "a740_dxvk.h"
+
+/* =========================================================================
+ * WDDM 2.0+ Explicit Residency (MakeResident / Evict via Paging Queue)
+ *
+ * Adreno740.sys is a WDDM 2.7 GpuMmu KMD; dxgmms2 enforces explicit residency
+ * on every allocation referenced by a DMA buffer (including legacy BitBlt
+ * D3DKMTPresent swapchains such as DXGI_SWAP_EFFECT_DISCARD / SEQUENTIAL).
+ * Without MakeResident, dxgmms2 rejects the present DMA buffer with
+ * "Allocation is not requested to be resident" -> DeviceState=DMAPAGEFAULT
+ * (DXGI_ERROR_DEVICE_HUNG) + STATUS_GRAPHICS_PRESENT_OCCLUDED.
+ * ========================================================================= */
+static HRESULT a740_ensure_paging_queue_locked(A740D11Device *device) {
+    if (device->base.hPagingQueue != 0)
+        return S_OK;
+    if (device->base.PagingQueueTried)
+        return S_FALSE;
+    device->base.PagingQueueTried = TRUE;
+
+    if (!device->base.KTCallbacks.pfnCreatePagingQueueCb ||
+        !device->base.KTCallbacks.pfnMakeResidentCb) {
+        return S_FALSE;
+    }
+
+    D3DDDICB_CREATEPAGINGQUEUE cpq = {0};
+    cpq.Priority             = D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL;
+    cpq.PhysicalAdapterIndex = 0u;
+    HRESULT hr = device->base.KTCallbacks.pfnCreatePagingQueueCb(device->base.hRTDevice.handle, &cpq);
+    if (FAILED(hr) || cpq.hPagingQueue == 0) {
+        A740_WARN("CreatePagingQueueCb failed hr=0x%08lx pq=0x%x",
+                  (unsigned long)hr, (unsigned)cpq.hPagingQueue);
+        return FAILED(hr) ? hr : S_FALSE;
+    }
+
+    device->base.hPagingQueue  = cpq.hPagingQueue;
+    device->base.PagingFenceVa = (volatile const UINT64 *)cpq.FenceValueCPUVirtualAddress;
+    device->hPagingSyncObj     = cpq.hSyncObject;
+    A740_INFO("CreatePagingQueueCb ready: pq=0x%x sync=0x%x va=%p",
+              (unsigned)cpq.hPagingQueue, (unsigned)cpq.hSyncObject, cpq.FenceValueCPUVirtualAddress);
+    return S_OK;
+}
+
+HRESULT a740_make_resident(A740D11Device *device, D3DKMT_HANDLE hAlloc) {
+    if (!device || hAlloc == 0)
+        return S_OK;
+    if (!device->base.KTCallbacks.pfnMakeResidentCb)
+        return S_OK;
+
+    if (device->base.presentLockInit)
+        EnterCriticalSection(&device->base.kmCtxLock);
+    HRESULT pq_hr = a740_ensure_paging_queue_locked(device);
+    D3DKMT_HANDLE pq = device->base.hPagingQueue;
+    D3DKMT_HANDLE sync_obj = device->hPagingSyncObj;
+    volatile const UINT64 *fence_va = device->base.PagingFenceVa;
+    if (device->base.presentLockInit)
+        LeaveCriticalSection(&device->base.kmCtxLock);
+
+    if (FAILED(pq_hr))
+        return pq_hr;
+    if (pq == 0)
+        return S_OK;
+
+    D3DDDI_MAKERESIDENT mr = {0};
+    mr.hPagingQueue          = pq;
+    mr.NumAllocations        = 1u;
+    mr.AllocationList        = &hAlloc;
+    mr.Flags.CantTrimFurther = 1u;
+    mr.Flags.MustSucceed     = 1u;
+
+    HRESULT hr = device->base.KTCallbacks.pfnMakeResidentCb(device->base.hRTDevice.handle, &mr);
+    if (hr == E_PENDING) {
+        if (device->base.KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb && sync_obj != 0) {
+            D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMCPU w = {0};
+            w.ObjectCount       = 1u;
+            w.ObjectHandleArray = &sync_obj;
+            w.FenceValueArray   = &mr.PagingFenceValue;
+            hr = device->base.KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb(
+                device->base.hRTDevice.handle, &w);
+        } else if (fence_va != NULL) {
+            DWORD start = GetTickCount();
+            while (*fence_va < mr.PagingFenceValue && (GetTickCount() - start) < 2000u)
+                Sleep(0);
+            hr = (*fence_va >= mr.PagingFenceValue) ? S_OK : E_FAIL;
+        } else {
+            hr = S_OK;
+        }
+    }
+    if (FAILED(hr)) {
+        A740_ERR("MakeResidentCb failed alloc=0x%x hr=0x%08lx",
+                 (unsigned)hAlloc, (unsigned long)hr);
+    }
+    return hr;
+}
+
+void a740_evict(A740D11Device *device, D3DKMT_HANDLE hAlloc) {
+    if (!device || hAlloc == 0 || !device->base.KTCallbacks.pfnEvictCb)
+        return;
+    D3DDDICB_EVICT ev = {0};
+    ev.NumAllocations = 1u;
+    ev.AllocationList = &hAlloc;
+    (void)device->base.KTCallbacks.pfnEvictCb(device->base.hRTDevice.handle, &ev);
+}
+
+SIZE_T APIENTRY a740_calc_resource_size(
+    D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *pArgs)
+{
+    (void)hDevice; (void)pArgs;
+    return sizeof(A740D11Resource);
+}
+
+SIZE_T APIENTRY a740_calc_opened_resource_size(
+    D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pArgs)
+{
+    (void)hDevice; (void)pArgs;
+    return sizeof(A740D11Resource);
+}
+
+static VkFormat a740_dxgi_to_vk_format(DXGI_FORMAT format) {
+    switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:    return VK_FORMAT_R32G32B32A32_SFLOAT;
+        case DXGI_FORMAT_R32G32B32A32_UINT:     return VK_FORMAT_R32G32B32A32_UINT;
+        case DXGI_FORMAT_R32G32B32A32_SINT:     return VK_FORMAT_R32G32B32A32_SINT;
+        case DXGI_FORMAT_R32G32B32_TYPELESS:    return VK_FORMAT_R32G32B32_SFLOAT;
+        case DXGI_FORMAT_R32G32B32_FLOAT:       return VK_FORMAT_R32G32B32_SFLOAT;
+        case DXGI_FORMAT_R32G32B32_UINT:        return VK_FORMAT_R32G32B32_UINT;
+        case DXGI_FORMAT_R32G32B32_SINT:        return VK_FORMAT_R32G32B32_SINT;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:    return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case DXGI_FORMAT_R16G16B16A16_UNORM:    return VK_FORMAT_R16G16B16A16_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_UINT:     return VK_FORMAT_R16G16B16A16_UINT;
+        case DXGI_FORMAT_R16G16B16A16_SNORM:    return VK_FORMAT_R16G16B16A16_SNORM;
+        case DXGI_FORMAT_R16G16B16A16_SINT:     return VK_FORMAT_R16G16B16A16_SINT;
+        case DXGI_FORMAT_R32G32_TYPELESS:       return VK_FORMAT_R32G32_SFLOAT;
+        case DXGI_FORMAT_R32G32_FLOAT:          return VK_FORMAT_R32G32_SFLOAT;
+        case DXGI_FORMAT_R32G32_UINT:           return VK_FORMAT_R32G32_UINT;
+        case DXGI_FORMAT_R32G32_SINT:           return VK_FORMAT_R32G32_SINT;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:  return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case DXGI_FORMAT_R10G10B10A2_UNORM:     return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case DXGI_FORMAT_R10G10B10A2_UINT:      return VK_FORMAT_A2B10G10R10_UINT_PACK32;
+        case DXGI_FORMAT_R11G11B10_FLOAT:       return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:     return VK_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:        return VK_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:   return VK_FORMAT_R8G8B8A8_SRGB;
+        case DXGI_FORMAT_R8G8B8A8_UINT:         return VK_FORMAT_R8G8B8A8_UINT;
+        case DXGI_FORMAT_R8G8B8A8_SNORM:        return VK_FORMAT_R8G8B8A8_SNORM;
+        case DXGI_FORMAT_R8G8B8A8_SINT:         return VK_FORMAT_R8G8B8A8_SINT;
+        case DXGI_FORMAT_R16G16_TYPELESS:       return VK_FORMAT_R16G16_SFLOAT;
+        case DXGI_FORMAT_R16G16_FLOAT:          return VK_FORMAT_R16G16_SFLOAT;
+        case DXGI_FORMAT_R16G16_UNORM:          return VK_FORMAT_R16G16_UNORM;
+        case DXGI_FORMAT_R16G16_UINT:           return VK_FORMAT_R16G16_UINT;
+        case DXGI_FORMAT_R16G16_SNORM:          return VK_FORMAT_R16G16_SNORM;
+        case DXGI_FORMAT_R16G16_SINT:           return VK_FORMAT_R16G16_SINT;
+        case DXGI_FORMAT_R32_TYPELESS:          return VK_FORMAT_R32_UINT;
+        case DXGI_FORMAT_D32_FLOAT:             return VK_FORMAT_D32_SFLOAT;
+        case DXGI_FORMAT_R32_FLOAT:             return VK_FORMAT_R32_SFLOAT;
+        case DXGI_FORMAT_R32_UINT:              return VK_FORMAT_R32_UINT;
+        case DXGI_FORMAT_R32_SINT:              return VK_FORMAT_R32_SINT;
+        case DXGI_FORMAT_R8G8_TYPELESS:         return VK_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R8G8_UNORM:            return VK_FORMAT_R8G8_UNORM;
+        case DXGI_FORMAT_R8G8_UINT:             return VK_FORMAT_R8G8_UINT;
+        case DXGI_FORMAT_R8G8_SNORM:            return VK_FORMAT_R8G8_SNORM;
+        case DXGI_FORMAT_R8G8_SINT:             return VK_FORMAT_R8G8_SINT;
+        case DXGI_FORMAT_R16_TYPELESS:          return VK_FORMAT_R16_UINT;
+        case DXGI_FORMAT_R16_FLOAT:             return VK_FORMAT_R16_SFLOAT;
+        case DXGI_FORMAT_D16_UNORM:             return VK_FORMAT_D16_UNORM;
+        case DXGI_FORMAT_R16_UNORM:             return VK_FORMAT_R16_UNORM;
+        case DXGI_FORMAT_R16_UINT:              return VK_FORMAT_R16_UINT;
+        case DXGI_FORMAT_R16_SNORM:             return VK_FORMAT_R16_SNORM;
+        case DXGI_FORMAT_R16_SINT:              return VK_FORMAT_R16_SINT;
+        case DXGI_FORMAT_R8_TYPELESS:           return VK_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_R8_UNORM:              return VK_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_R8_UINT:               return VK_FORMAT_R8_UINT;
+        case DXGI_FORMAT_R8_SNORM:              return VK_FORMAT_R8_SNORM;
+        case DXGI_FORMAT_R8_SINT:               return VK_FORMAT_R8_SINT;
+        case DXGI_FORMAT_A8_UNORM:              return VK_FORMAT_A8_UNORM;
+        case DXGI_FORMAT_BC1_TYPELESS:
+        case DXGI_FORMAT_BC1_UNORM:             return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        case DXGI_FORMAT_BC1_UNORM_SRGB:        return VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC2_UNORM:             return VK_FORMAT_BC2_UNORM_BLOCK;
+        case DXGI_FORMAT_BC2_UNORM_SRGB:        return VK_FORMAT_BC2_SRGB_BLOCK;
+        case DXGI_FORMAT_BC3_TYPELESS:
+        case DXGI_FORMAT_BC3_UNORM:             return VK_FORMAT_BC3_UNORM_BLOCK;
+        case DXGI_FORMAT_BC3_UNORM_SRGB:        return VK_FORMAT_BC3_SRGB_BLOCK;
+        case DXGI_FORMAT_BC4_TYPELESS:
+        case DXGI_FORMAT_BC4_UNORM:             return VK_FORMAT_BC4_UNORM_BLOCK;
+        case DXGI_FORMAT_BC4_SNORM:             return VK_FORMAT_BC4_SNORM_BLOCK;
+        case DXGI_FORMAT_BC5_TYPELESS:
+        case DXGI_FORMAT_BC5_UNORM:             return VK_FORMAT_BC5_UNORM_BLOCK;
+        case DXGI_FORMAT_BC5_SNORM:             return VK_FORMAT_BC5_SNORM_BLOCK;
+        case DXGI_FORMAT_BC6H_TYPELESS:
+        case DXGI_FORMAT_BC6H_UF16:             return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+        case DXGI_FORMAT_BC6H_SF16:             return VK_FORMAT_BC6H_SFLOAT_BLOCK;
+        case DXGI_FORMAT_BC7_TYPELESS:
+        case DXGI_FORMAT_BC7_UNORM:             return VK_FORMAT_BC7_UNORM_BLOCK;
+        case DXGI_FORMAT_BC7_UNORM_SRGB:        return VK_FORMAT_BC7_SRGB_BLOCK;
+        case DXGI_FORMAT_B5G6R5_UNORM:          return VK_FORMAT_R5G6B5_UNORM_PACK16;
+        case DXGI_FORMAT_B5G5R5A1_UNORM:        return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:        return VK_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM:        return VK_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:     return VK_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:   return VK_FORMAT_B8G8R8A8_SRGB;
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:     return VK_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:   return VK_FORMAT_B8G8R8A8_SRGB;
+        case DXGI_FORMAT_AYUV:                  return VK_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_NV12:                  return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        case DXGI_FORMAT_P010:                  return VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+        case DXGI_FORMAT_P016:                  return VK_FORMAT_G16_B16R16_2PLANE_420_UNORM;
+        case DXGI_FORMAT_420_OPAQUE:            return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        case DXGI_FORMAT_YUY2:                  return VK_FORMAT_G8B8G8R8_422_UNORM;
+        case DXGI_FORMAT_B4G4R4A4_UNORM:        return VK_FORMAT_A4R4G4B4_UNORM_PACK16;
+        default:                                return VK_FORMAT_UNDEFINED;
+    }
+}
+
+#define A740_FMT_FAMILY(...) do { \
+    static const VkFormat fmts[] = { __VA_ARGS__ }; \
+    *vk_formats = fmts; \
+    *vk_count = (uint32_t)ARRAY_SIZE(fmts); \
+    return true; \
+} while (0)
+
+static bool a740_dxgi_to_vk_format_family(
+    DXGI_FORMAT format, const VkFormat **vk_formats, uint32_t *vk_count)
+{
+    switch (format) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT, VK_FORMAT_R32G32B32A32_SFLOAT);
+        case DXGI_FORMAT_R32G32B32_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT, VK_FORMAT_R32G32B32_SFLOAT);
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_R16G16B16A16_SFLOAT);
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32);
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT);
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            A740_FMT_FAMILY(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB);
+        case DXGI_FORMAT_R16G16_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT);
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+            A740_FMT_FAMILY(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB);
+        case DXGI_FORMAT_R8_TYPELESS:
+            A740_FMT_FAMILY(VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SNORM);
+        case DXGI_FORMAT_A8_UNORM:
+            A740_FMT_FAMILY(VK_FORMAT_R8_UNORM, VK_FORMAT_A8_UNORM);
+        case DXGI_FORMAT_NV12:
+        case DXGI_FORMAT_420_OPAQUE:
+            A740_FMT_FAMILY(VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT);
+        case DXGI_FORMAT_P010:
+            A740_FMT_FAMILY(VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT);
+        case DXGI_FORMAT_P016:
+            A740_FMT_FAMILY(VK_FORMAT_G16_B16R16_2PLANE_420_UNORM, VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT);
+        case DXGI_FORMAT_YUY2:
+            A740_FMT_FAMILY(VK_FORMAT_G8B8G8R8_422_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UINT);
+        default:
+            return false;
+    }
+}
+
+static VkSampleCountFlagBits a740_dxgi_to_vk_samples(UINT count) {
+    switch (count) {
+        case 0:
+        case 1:  return VK_SAMPLE_COUNT_1_BIT;
+        case 2:  return VK_SAMPLE_COUNT_2_BIT;
+        case 4:  return VK_SAMPLE_COUNT_4_BIT;
+        case 8:  return VK_SAMPLE_COUNT_8_BIT;
+        case 16: return VK_SAMPLE_COUNT_16_BIT;
+        default: return 0;
+    }
+}
+
+static int a740_find_mem_type(A740D11Device *device, VkMemoryPropertyFlags flags, uint32_t req_bits) {
+    VkPhysicalDeviceMemoryProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+    };
+    device->vk_GetPhysicalDeviceMemoryProperties2(device->vk_phys, &props);
+    for (uint32_t i = 0; i < props.memoryProperties.memoryTypeCount; i++) {
+        if ((req_bits & (1u << i)) &&
+            (props.memoryProperties.memoryTypes[i].propertyFlags & flags) == flags) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static VkImageUsageFlags a740_shared_image_usage(DXGI_FORMAT fmt) {
+    if (a740_d11_is_planar_yuv((uint32_t)fmt)) {
+        return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
+    if (fmt == DXGI_FORMAT_D32_FLOAT || fmt == DXGI_FORMAT_D16_UNORM) {
+        return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT |
+               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+    if (a740_d11_is_block_compressed((uint32_t)fmt)) {
+        return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
+    return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+           VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+           VK_IMAGE_USAGE_SAMPLED_BIT |
+           VK_IMAGE_USAGE_STORAGE_BIT |
+           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+}
+
+static VkFormat a740_resolve_vk_format(A740D11Device *device, DXGI_FORMAT format) {
+    VkFormat vk_fmt = a740_dxgi_to_vk_format(format);
+    if (vk_fmt == VK_FORMAT_A8_UNORM && device && device->vk_GetPhysicalDeviceFormatProperties2) {
+        VkFormatProperties2 fp = { .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2 };
+        device->vk_GetPhysicalDeviceFormatProperties2(device->vk_phys, VK_FORMAT_A8_UNORM, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                          VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        if ((fp.formatProperties.optimalTilingFeatures & need) != need)
+            vk_fmt = VK_FORMAT_R8_UNORM;
+    }
+    return vk_fmt;
+}
+
+/* Create or import a dedicated external VkImage + VkDeviceMemory backed by Adreno740 GEM BO.
+ * If import_bo != 0: imports existing GEM BO via OPAQUE_WIN32_KMT_BIT.
+ * If import_bo == 0: allocates new shareable GEM BO and exports its handle to *out_gem_bo. */
+static HRESULT a740_create_or_import_vk_image(
+    A740D11Device *device,
+    const D3D11_TEXTURE2D_DESC1 *desc,
+    VkImageTiling tiling,
+    const void *image_pnext,
+    uint32_t import_bo,
+    VkDeviceMemory *out_memory,
+    VkImage *out_image,
+    uint32_t *out_gem_bo,
+    uint64_t *out_alloc_size)
+{
+    VkFormat vk_fmt = a740_resolve_vk_format(device, desc->Format);
+    VkSampleCountFlagBits samples = a740_dxgi_to_vk_samples(desc->SampleDesc.Count);
+    if (vk_fmt == VK_FORMAT_UNDEFINED || samples == 0)
+        return E_INVALIDARG;
+
+    VkExternalMemoryImageCreateInfo ext_info = {
+        .sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+        .pNext       = image_pnext,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+    };
+
+    VkImageFormatListCreateInfo fmt_list = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+        .pNext = &ext_info,
+    };
+
+    VkImageCreateFlags img_flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    const void *ci_pnext = &ext_info;
+    if (a740_dxgi_to_vk_format_family(desc->Format, &fmt_list.pViewFormats, &fmt_list.viewFormatCount)) {
+        img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        ci_pnext = &fmt_list;
+    }
+
+    VkImageCreateInfo img_ci = {
+        .sType                 = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext                 = ci_pnext,
+        .flags                 = img_flags,
+        .imageType             = VK_IMAGE_TYPE_2D,
+        .format                = vk_fmt,
+        .extent                = { desc->Width, desc->Height, 1 },
+        .mipLevels             = desc->MipLevels ? desc->MipLevels : 1u,
+        .arrayLayers           = desc->ArraySize ? desc->ArraySize : 1u,
+        .samples               = samples,
+        .tiling                = tiling,
+        .usage                 = a740_shared_image_usage(desc->Format),
+        .sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices   = NULL,
+        .initialLayout         = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    VkImage img = VK_NULL_HANDLE;
+    VkResult vkr = device->vk_CreateImage(device->vk_dev, &img_ci, NULL, &img);
+    if (vkr != VK_SUCCESS) {
+        A740_ERR("vkCreateImage failed: fmt=%u %ux%u tiling=%d res=%s",
+                 (unsigned)desc->Format, desc->Width, desc->Height, (int)tiling, a740_vk_result_str(vkr));
+        return E_OUTOFMEMORY;
+    }
+
+    VkImageMemoryRequirementsInfo2 req_info = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+        .image = img,
+    };
+    VkMemoryRequirements2 req = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+    };
+    device->vk_GetImageMemoryRequirements2(device->vk_dev, &req_info, &req);
+
+    int mem_idx = a740_find_mem_type(device, 0, req.memoryRequirements.memoryTypeBits);
+    if (mem_idx < 0) {
+        device->vk_DestroyImage(device->vk_dev, img, NULL);
+        return E_OUTOFMEMORY;
+    }
+
+    VkMemoryDedicatedAllocateInfo dedicated = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .image = img,
+    };
+    VkExportMemoryAllocateInfo export_info = {
+        .sType       = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
+        .pNext       = &dedicated,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+    };
+    VkImportMemoryWin32HandleInfoKHR import_info = {
+        .sType      = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
+        .pNext      = &dedicated,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+        .handle     = (HANDLE)(uintptr_t)import_bo,
+    };
+
+    VkMemoryAllocateInfo alloc_ci = {
+        .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext           = (import_bo != 0u) ? (const void *)&import_info : (const void *)&export_info,
+        .allocationSize  = req.memoryRequirements.size,
+        .memoryTypeIndex = (uint32_t)mem_idx,
+    };
+
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    vkr = device->vk_AllocateMemory(device->vk_dev, &alloc_ci, NULL, &mem);
+    if (vkr != VK_SUCCESS) {
+        A740_ERR("vkAllocateMemory(import=%u size=%llu) failed: %s",
+                 import_bo, (unsigned long long)req.memoryRequirements.size, a740_vk_result_str(vkr));
+        device->vk_DestroyImage(device->vk_dev, img, NULL);
+        return E_OUTOFMEMORY;
+    }
+
+    VkBindImageMemoryInfo bind_info = {
+        .sType        = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+        .image        = img,
+        .memory       = mem,
+        .memoryOffset = 0,
+    };
+    vkr = device->vk_BindImageMemory2(device->vk_dev, 1, &bind_info);
+    if (vkr != VK_SUCCESS) {
+        A740_ERR("vkBindImageMemory2 failed: %s", a740_vk_result_str(vkr));
+        device->vk_FreeMemory(device->vk_dev, mem, NULL);
+        device->vk_DestroyImage(device->vk_dev, img, NULL);
+        return E_OUTOFMEMORY;
+    }
+
+    if (import_bo == 0u && out_gem_bo != NULL) {
+        VkMemoryGetWin32HandleInfoKHR get_h = {
+            .sType      = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
+            .memory     = mem,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT,
+        };
+        HANDLE raw_h = NULL;
+        vkr = device->vk_GetMemoryWin32HandleKHR(device->vk_dev, &get_h, &raw_h);
+        if (vkr != VK_SUCCESS || raw_h == NULL) {
+            A740_ERR("vkGetMemoryWin32HandleKHR failed: %s", a740_vk_result_str(vkr));
+            device->vk_FreeMemory(device->vk_dev, mem, NULL);
+            device->vk_DestroyImage(device->vk_dev, img, NULL);
+            return E_OUTOFMEMORY;
+        }
+        *out_gem_bo = (uint32_t)(uintptr_t)raw_h;
+    }
+
+    *out_image = img;
+    *out_memory = mem;
+    if (out_alloc_size)
+        *out_alloc_size = req.memoryRequirements.size;
+    return S_OK;
+}
+
+static void a740_upload_initial_subresources(
+    A740D11Device *device, ID3D11Resource *res,
+    const D3D11_SUBRESOURCE_DATA *init_data, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        ID3D11DeviceContext1_UpdateSubresource(
+            device->base.pCtx1, res, (UINT)i, NULL,
+            init_data[i].pSysMem, init_data[i].SysMemPitch, init_data[i].SysMemSlicePitch);
+    }
+    if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
+        ID3D11DeviceContext1_Flush(device->base.pCtx1);
+}
+
+static bool a740_is_shared_ddi_misc(UINT misc_flags) {
+    UINT mask = D3D10_DDI_RESOURCE_MISC_SHARED;
+#ifdef D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
+    mask |= D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+#endif
+#ifdef D3D11_1DDI_RESOURCE_MISC_SHARED_NTHANDLE
+    mask |= D3D11_1DDI_RESOURCE_MISC_SHARED_NTHANDLE;
+#endif
+    return (misc_flags & mask) != 0u;
+}
+
+VOID APIENTRY a740_create_resource(
+    D3D10DDI_HDEVICE hDevice,
+    const D3D11DDIARG_CREATERESOURCE *pArgs,
+    D3D10DDI_HRESOURCE hResource,
+    D3D10DDI_HRTRESOURCE hRTResource)
+{
+    A740D11Device *device     = (A740D11Device *)hDevice.pDrvPrivate;
+    A740D11Resource *resource = (A740D11Resource *)hResource.pDrvPrivate;
+    if (!device || !resource || !pArgs)
+        return;
+
+    memset(resource, 0, sizeof(*resource));
+    resource->base.hRTResource = hRTResource;
+    resource->base.Dimension   = pArgs->ResourceDimension;
+    resource->base.Format      = pArgs->Format;
+    resource->base.MipLevels   = pArgs->MipLevels ? pArgs->MipLevels : 1u;
+    resource->base.ArraySize   = pArgs->ArraySize ? pArgs->ArraySize : 1u;
+    resource->base.BindFlags   = pArgs->BindFlags;
+    resource->base.MiscFlags   = pArgs->MiscFlags;
+    resource->base.MapFlags    = pArgs->MapFlags;
+    resource->base.Usage       = pArgs->Usage;
+    resource->base.SampleDesc  = pArgs->SampleDesc;
+    if (resource->base.SampleDesc.Count == 0)
+        resource->base.SampleDesc.Count = 1;
+    resource->base.ByteStride  = pArgs->ByteStride;
+
+    if (pArgs->pMipInfoList) {
+        resource->base.Width  = pArgs->pMipInfoList[0].TexelWidth;
+        resource->base.Height = pArgs->pMipInfoList[0].TexelHeight;
+        resource->base.Depth  = pArgs->pMipInfoList[0].TexelDepth;
+    }
+
+    bool bind_present = (pArgs->BindFlags & D3D10_DDI_BIND_PRESENT) != 0u;
+    bool is_primary   = (pArgs->pPrimaryDesc != NULL);
+    bool is_shared    = a740_is_shared_ddi_misc(pArgs->MiscFlags);
+
+    resource->base.IsPresentable = is_primary ? TRUE : FALSE;
+    resource->base.IsShared      = is_shared ? TRUE : FALSE;
+
+    D3D11_USAGE usage = D3D11_USAGE_DEFAULT;
+    UINT cpu_access = 0, bind = 0, misc = 0;
+    tritonTranslateUsage(pArgs, &usage, &cpu_access, &bind, &misc);
+
+    if (bind_present || is_primary) {
+        if (usage != D3D11_USAGE_STAGING)
+            bind |= D3D11_BIND_SHADER_RESOURCE;
+        misc |= D3D11_RESOURCE_MISC_SHARED;
+    }
+
+    D3D11_SUBRESOURCE_DATA *init_data = tritonBuildInitData(pArgs);
+    HRESULT hr = E_FAIL;
+
+    /* Zero-copy WDDM KMD shared / primary / presentable 2D textures */
+    if (pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
+        (is_primary || bind_present || is_shared)) {
+        bool use_linear = a740_d11_should_use_linear_shared(
+            resource->base.MipLevels, resource->base.ArraySize,
+            resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
+            is_primary || bind_present);
+
+        D3D11_TEXTURE2D_DESC1 desc = {
+            .Width          = resource->base.Width,
+            .Height         = resource->base.Height,
+            .MipLevels      = resource->base.MipLevels,
+            .ArraySize      = resource->base.ArraySize,
+            .Format         = resource->base.Format,
+            .SampleDesc     = resource->base.SampleDesc,
+            .Usage          = usage,
+            .BindFlags      = bind,
+            .CPUAccessFlags = cpu_access,
+            .MiscFlags      = a740_d11_normalize_dxvk_misc_flags(misc),
+            .TextureLayout  = D3D11_TEXTURE_LAYOUT_UNDEFINED,
+        };
+
+        uint32_t gem_bo = 0;
+        uint64_t alloc_size = 0;
+        hr = a740_create_or_import_vk_image(
+            device, &desc,
+            use_linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
+            NULL, 0u,
+            &resource->vk_memory, &resource->vk_image, &gem_bo, &alloc_size);
+        if (FAILED(hr)) {
+            free(init_data);
+            tritonSetError(&device->base, hr);
+            return;
+        }
+
+        uint32_t pitch0 = 0, off0 = 0, pitch1 = 0, off1 = 0;
+        if (use_linear) {
+            VkImageSubresource sub0 = {
+                .aspectMask = a740_d11_is_planar_yuv((uint32_t)desc.Format)
+                    ? VK_IMAGE_ASPECT_PLANE_0_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel   = 0,
+                .arrayLayer = 0,
+            };
+            VkSubresourceLayout lay0 = {0};
+            device->vk_GetImageSubresourceLayout(device->vk_dev, resource->vk_image, &sub0, &lay0);
+            pitch0 = (uint32_t)lay0.rowPitch;
+            off0   = (uint32_t)lay0.offset;
+            if (a740_d11_is_planar_yuv((uint32_t)desc.Format)) {
+                VkImageSubresource sub1 = {
+                    .aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT,
+                    .mipLevel   = 0,
+                    .arrayLayer = 0,
+                };
+                VkSubresourceLayout lay1 = {0};
+                device->vk_GetImageSubresourceLayout(device->vk_dev, resource->vk_image, &sub1, &lay1);
+                pitch1 = (uint32_t)lay1.rowPitch;
+                off1   = (uint32_t)lay1.offset;
+            }
+        }
+
+        struct topazgpu_alloc ta;
+        if (!a740_d11_pack_alloc(
+                &ta, desc.Width, desc.Height, pitch0, (uint32_t)desc.Format,
+                gem_bo, off0, alloc_size, off1, pitch1,
+                desc.MipLevels, desc.ArraySize, desc.SampleDesc.Count,
+                is_primary, is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u,
+                !use_linear)) {
+            A740_ERR("CreateResource: topazgpu_alloc packing failed (%ux%u fmt=%u pitch=%u sz=%llu)",
+                     desc.Width, desc.Height, (unsigned)desc.Format, pitch0, (unsigned long long)alloc_size);
+            device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+            device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+            resource->vk_image = VK_NULL_HANDLE;
+            resource->vk_memory = VK_NULL_HANDLE;
+            free(init_data);
+            tritonSetError(&device->base, E_OUTOFMEMORY);
+            return;
+        }
+
+        if (bind_present && !is_primary)
+            ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+
+        D3DDDI_ALLOCATIONINFO2 ai = {0};
+        ai.pPrivateDriverData    = &ta;
+        ai.PrivateDriverDataSize = sizeof(ta);
+        ai.Flags.Primary         = is_primary ? 1u : 0u;
+
+        D3DDDICB_ALLOCATE allocate = {0};
+        allocate.hResource        = hRTResource.handle;
+        allocate.NumAllocations   = 1;
+        allocate.pAllocationInfo2 = &ai;
+
+        hr = device->base.KTCallbacks.pfnAllocateCb(device->base.hRTDevice.handle, &allocate);
+        if (FAILED(hr) || ai.hAllocation == 0) {
+            A740_ERR("CreateResource: pfnAllocateCb failed hr=0x%08lx alloc=0x%x bo=%u",
+                     (unsigned long)hr, (unsigned)ai.hAllocation, gem_bo);
+            device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+            device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+            resource->vk_image = VK_NULL_HANDLE;
+            resource->vk_memory = VK_NULL_HANDLE;
+            free(init_data);
+            tritonSetError(&device->base, FAILED(hr) ? hr : E_OUTOFMEMORY);
+            return;
+        }
+
+        resource->base.hKMAllocation = ai.hAllocation;
+        resource->base.hKMResource   = allocate.hKMResource;
+        resource->owns_km_alloc      = TRUE;
+        resource->is_optimal_shared  = !use_linear ? TRUE : FALSE;
+
+        hr = a740_make_resident(device, ai.hAllocation);
+        if (FAILED(hr)) {
+            a740_destroy_resource(hDevice, hResource);
+            free(init_data);
+            tritonSetError(&device->base, hr);
+            return;
+        }
+        resource->is_resident = (device->base.hPagingQueue != 0) ? TRUE : FALSE;
+
+        ID3D11Texture2D *tex = NULL;
+        hr = DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImageEx(
+            device->base.pDev1, &desc, resource->vk_image,
+            use_linear ? TRUE : FALSE, FALSE, &tex);
+        if (FAILED(hr) || !tex) {
+            A740_ERR("CreateResource: DXVK CreateTexture2DFromVkImageEx failed hr=0x%08lx", (unsigned long)hr);
+            a740_destroy_resource(hDevice, hResource);
+            free(init_data);
+            tritonSetError(&device->base, FAILED(hr) ? hr : E_FAIL);
+            return;
+        }
+
+        InterlockedExchange(&device->has_shared_resources, 1);
+        resource->base.pResource = (ID3D11Resource *)tex;
+        if (is_primary || bind_present) {
+            A740_INFO("CreateResource(present): %ux%u fmt=%u bind=0x%x misc=0x%x prim=%d lin=%d bo=%u alloc=0x%x pitch=%u",
+                      desc.Width, desc.Height, (unsigned)desc.Format,
+                      (unsigned)pArgs->BindFlags, (unsigned)pArgs->MiscFlags,
+                      is_primary ? 1 : 0, use_linear ? 1 : 0,
+                      gem_bo, (unsigned)ai.hAllocation, pitch0);
+        }
+        if (init_data) {
+            a740_upload_initial_subresources(device, resource->base.pResource, init_data,
+                                             (size_t)desc.MipLevels * (size_t)desc.ArraySize);
+            free(init_data);
+        }
+        return;
+    }
+
+    /* Non-shared resources: delegate straight to DXVK ID3D11Device1 */
+    switch (pArgs->ResourceDimension) {
+        case D3D10DDIRESOURCE_TEXTURE2D: {
+            D3D11_TEXTURE2D_DESC desc = {
+                .Width          = resource->base.Width,
+                .Height         = resource->base.Height,
+                .MipLevels      = resource->base.MipLevels,
+                .ArraySize      = resource->base.ArraySize,
+                .Format         = resource->base.Format,
+                .SampleDesc     = resource->base.SampleDesc,
+                .Usage          = usage,
+                .BindFlags      = bind,
+                .CPUAccessFlags = cpu_access,
+                .MiscFlags      = misc,
+            };
+            ID3D11Texture2D *tex = NULL;
+            hr = ID3D11Device1_CreateTexture2D(device->base.pDev1, &desc, init_data, &tex);
+            if (SUCCEEDED(hr))
+                resource->base.pResource = (ID3D11Resource *)tex;
+            break;
+        }
+        case D3D10DDIRESOURCE_BUFFER:
+        case D3D11DDIRESOURCE_BUFFEREX: {
+            D3D11_BUFFER_DESC desc = {
+                .ByteWidth           = resource->base.Width,
+                .Usage               = usage,
+                .BindFlags           = bind,
+                .CPUAccessFlags      = cpu_access,
+                .MiscFlags           = misc,
+                .StructureByteStride = resource->base.ByteStride,
+            };
+            ID3D11Buffer *buf = NULL;
+            hr = ID3D11Device1_CreateBuffer(device->base.pDev1, &desc, init_data, &buf);
+            if (SUCCEEDED(hr))
+                resource->base.pResource = (ID3D11Resource *)buf;
+            break;
+        }
+        case D3D10DDIRESOURCE_TEXTURE1D: {
+            D3D11_TEXTURE1D_DESC desc = {
+                .Width          = resource->base.Width,
+                .MipLevels      = resource->base.MipLevels,
+                .ArraySize      = resource->base.ArraySize,
+                .Format         = resource->base.Format,
+                .Usage          = usage,
+                .BindFlags      = bind,
+                .CPUAccessFlags = cpu_access,
+                .MiscFlags      = misc,
+            };
+            ID3D11Texture1D *tex = NULL;
+            hr = ID3D11Device1_CreateTexture1D(device->base.pDev1, &desc, init_data, &tex);
+            if (SUCCEEDED(hr))
+                resource->base.pResource = (ID3D11Resource *)tex;
+            break;
+        }
+        case D3D10DDIRESOURCE_TEXTURE3D: {
+            D3D11_TEXTURE3D_DESC desc = {
+                .Width          = resource->base.Width,
+                .Height         = resource->base.Height,
+                .Depth          = resource->base.Depth,
+                .MipLevels      = resource->base.MipLevels,
+                .Format         = resource->base.Format,
+                .Usage          = usage,
+                .BindFlags      = bind,
+                .CPUAccessFlags = cpu_access,
+                .MiscFlags      = misc,
+            };
+            ID3D11Texture3D *tex = NULL;
+            hr = ID3D11Device1_CreateTexture3D(device->base.pDev1, &desc, init_data, &tex);
+            if (SUCCEEDED(hr))
+                resource->base.pResource = (ID3D11Resource *)tex;
+            break;
+        }
+        case D3D10DDIRESOURCE_TEXTURECUBE: {
+            D3D11_TEXTURE2D_DESC desc = {
+                .Width          = resource->base.Width,
+                .Height         = resource->base.Height,
+                .MipLevels      = resource->base.MipLevels,
+                .ArraySize      = resource->base.ArraySize >= 6u ? resource->base.ArraySize : 6u,
+                .Format         = resource->base.Format,
+                .SampleDesc     = resource->base.SampleDesc,
+                .Usage          = usage,
+                .BindFlags      = bind,
+                .CPUAccessFlags = cpu_access,
+                .MiscFlags      = misc | D3D11_RESOURCE_MISC_TEXTURECUBE,
+            };
+            ID3D11Texture2D *tex = NULL;
+            hr = ID3D11Device1_CreateTexture2D(device->base.pDev1, &desc, init_data, &tex);
+            if (SUCCEEDED(hr))
+                resource->base.pResource = (ID3D11Resource *)tex;
+            break;
+        }
+        default:
+            hr = E_INVALIDARG;
+            break;
+    }
+
+    free(init_data);
+    if (FAILED(hr) || !resource->base.pResource) {
+        A740_ERR("CreateResource: DXVK create dim=%u fmt=%u %ux%u failed hr=0x%08lx",
+                 (unsigned)pArgs->ResourceDimension, (unsigned)pArgs->Format,
+                 resource->base.Width, resource->base.Height, (unsigned long)hr);
+        tritonSetError(&device->base, FAILED(hr) ? hr : E_FAIL);
+    }
+}
+
+VOID APIENTRY a740_open_resource(
+    D3D10DDI_HDEVICE hDevice,
+    const D3D10DDIARG_OPENRESOURCE *pArgs,
+    D3D10DDI_HRESOURCE hResource,
+    D3D10DDI_HRTRESOURCE hRTResource)
+{
+    A740D11Device *device     = (A740D11Device *)hDevice.pDrvPrivate;
+    A740D11Resource *resource = (A740D11Resource *)hResource.pDrvPrivate;
+    if (!device || !resource || !pArgs || pArgs->NumAllocations < 1u) {
+        if (device) tritonSetError(&device->base, E_INVALIDARG);
+        return;
+    }
+
+    memset(resource, 0, sizeof(*resource));
+
+    const struct topazgpu_alloc *a = NULL;
+    D3DKMT_HANDLE hAlloc = 0;
+    if (pArgs->pOpenAllocationInfo2) {
+        hAlloc = pArgs->pOpenAllocationInfo2[0].hAllocation;
+        if (pArgs->pOpenAllocationInfo2[0].pPrivateDriverData &&
+            pArgs->pOpenAllocationInfo2[0].PrivateDriverDataSize >= sizeof(*a)) {
+            a = (const struct topazgpu_alloc *)pArgs->pOpenAllocationInfo2[0].pPrivateDriverData;
+        }
+    } else if (pArgs->pOpenAllocationInfo) {
+        hAlloc = pArgs->pOpenAllocationInfo[0].hAllocation;
+        if (pArgs->pOpenAllocationInfo[0].pPrivateDriverData &&
+            pArgs->pOpenAllocationInfo[0].PrivateDriverDataSize >= sizeof(*a)) {
+            a = (const struct topazgpu_alloc *)pArgs->pOpenAllocationInfo[0].pPrivateDriverData;
+        }
+    }
+
+    if (!a || a->magic != TOPAZGPU_ALLOC_MAGIC || a->bo == 0u ||
+        a->width == 0u || a->height == 0u) {
+        A740_ERR("OpenResource: invalid topazgpu_alloc (ptr=%p magic=0x%x bo=%u %ux%u)",
+                 (const void *)a, a ? a->magic : 0u, a ? a->bo : 0u,
+                 a ? a->width : 0u, a ? a->height : 0u);
+        tritonSetError(&device->base, E_INVALIDARG);
+        return;
+    }
+
+    DXGI_FORMAT fmt = (DXGI_FORMAT)a740_d11_dxgi_from_alloc(a);
+    bool is_opt = a740_d11_alloc_is_optimal(a);
+    uint32_t mips = 1u, arr = 1u, samples = 1u;
+    a740_d11_alloc_unpack_dims(a, &mips, &arr, &samples);
+
+    resource->base.hRTResource   = hRTResource;
+    resource->base.Dimension     = D3D10DDIRESOURCE_TEXTURE2D;
+    resource->base.Format        = fmt;
+    resource->base.Width         = a->width;
+    resource->base.Height        = a->height;
+    resource->base.Depth         = 1;
+    resource->base.MipLevels     = mips;
+    resource->base.ArraySize     = arr;
+    resource->base.SampleDesc.Count   = samples;
+    resource->base.SampleDesc.Quality = 0;
+    resource->base.BindFlags     = D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE;
+    resource->base.MiscFlags     = D3D10_DDI_RESOURCE_MISC_SHARED;
+    resource->base.IsShared      = TRUE;
+    resource->base.IsPresentable = (a->flags & TOPAZGPU_ALLOC_F_PRIMARY) ? TRUE : FALSE;
+    resource->base.hKMResource   = pArgs->hKMResource.handle;
+    resource->base.hKMAllocation = hAlloc;
+    resource->owns_km_alloc      = FALSE;
+    resource->is_optimal_shared  = is_opt ? TRUE : FALSE;
+
+    UINT dxvk_bind = D3D11_BIND_SHADER_RESOURCE;
+    if (!a740_d11_is_planar_yuv((uint32_t)fmt) && !a740_d11_is_block_compressed((uint32_t)fmt))
+        dxvk_bind |= D3D11_BIND_RENDER_TARGET;
+
+    D3D11_TEXTURE2D_DESC1 desc = {
+        .Width          = resource->base.Width,
+        .Height         = resource->base.Height,
+        .MipLevels      = resource->base.MipLevels,
+        .ArraySize      = resource->base.ArraySize,
+        .Format         = resource->base.Format,
+        .SampleDesc     = resource->base.SampleDesc,
+        .Usage          = D3D11_USAGE_DEFAULT,
+        .BindFlags      = dxvk_bind,
+        .CPUAccessFlags = 0,
+        .MiscFlags      = D3D11_RESOURCE_MISC_SHARED,
+        .TextureLayout  = D3D11_TEXTURE_LAYOUT_UNDEFINED,
+    };
+
+    HRESULT hr = E_FAIL;
+    if (!is_opt && a->pitch > 0u && a740_d11_is_planar_yuv((uint32_t)fmt)) {
+        VkSubresourceLayout planes[2] = {0};
+        uint32_t plane_cnt = 2u;
+        planes[0].offset   = a->bo_offset;
+        planes[0].rowPitch = a->pitch;
+        planes[1].offset   = a->reserved[2] ? a->reserved[2] : (a->bo_offset + (uint64_t)a->pitch * a->height);
+        planes[1].rowPitch = a->reserved[3] ? a->reserved[3] : a->pitch;
+        VkImageDrmFormatModifierExplicitCreateInfoEXT mod_ci = {
+            .sType                       = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .drmFormatModifier           = DRM_FORMAT_MOD_LINEAR,
+            .drmFormatModifierPlaneCount = plane_cnt,
+            .pPlaneLayouts               = planes,
+        };
+        hr = a740_create_or_import_vk_image(
+            device, &desc, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, &mod_ci,
+            a->bo, &resource->vk_memory, &resource->vk_image, NULL, NULL);
+        if (FAILED(hr)) {
+            /* Fallback: plain VK_IMAGE_TILING_LINEAR if Turnip rejects explicit modifier for this format */
+            hr = a740_create_or_import_vk_image(
+                device, &desc, VK_IMAGE_TILING_LINEAR, NULL,
+                a->bo, &resource->vk_memory, &resource->vk_image, NULL, NULL);
+        }
+    } else if (!is_opt) {
+        hr = a740_create_or_import_vk_image(
+            device, &desc, VK_IMAGE_TILING_LINEAR, NULL,
+            a->bo, &resource->vk_memory, &resource->vk_image, NULL, NULL);
+    } else {
+        hr = a740_create_or_import_vk_image(
+            device, &desc, VK_IMAGE_TILING_OPTIMAL, NULL,
+            a->bo, &resource->vk_memory, &resource->vk_image, NULL, NULL);
+    }
+
+    if (FAILED(hr)) {
+        A740_ERR("OpenResource: Vulkan import failed bo=%u %ux%u fmt=%u hr=0x%08lx",
+                 a->bo, a->width, a->height, (unsigned)fmt, (unsigned long)hr);
+        tritonSetError(&device->base, hr);
+        return;
+    }
+
+    ID3D11Texture2D *tex = NULL;
+    hr = DXVK_IDXGIVkInteropDevice1_CreateTexture2DFromVkImageEx(
+        device->base.pDev1, &desc, resource->vk_image,
+        !is_opt ? TRUE : FALSE, TRUE, &tex);
+    if (FAILED(hr) || !tex) {
+        A740_ERR("OpenResource: DXVK CreateTexture2DFromVkImageEx failed hr=0x%08lx", (unsigned long)hr);
+        device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+        device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+        resource->vk_image = VK_NULL_HANDLE;
+        resource->vk_memory = VK_NULL_HANDLE;
+        tritonSetError(&device->base, FAILED(hr) ? hr : E_FAIL);
+        return;
+    }
+
+    if (hAlloc != 0) {
+        if (SUCCEEDED(a740_make_resident(device, hAlloc)) && device->base.hPagingQueue != 0)
+            resource->is_resident = TRUE;
+    }
+
+    InterlockedExchange(&device->has_shared_resources, 1);
+    resource->base.pResource = (ID3D11Resource *)tex;
+}
+
+VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource) {
+    A740D11Device *device     = (A740D11Device *)hDevice.pDrvPrivate;
+    A740D11Resource *resource = (A740D11Resource *)hResource.pDrvPrivate;
+    if (!device || !resource)
+        return;
+
+    bool has_external_vk = (resource->vk_image != VK_NULL_HANDLE || resource->vk_memory != VK_NULL_HANDLE);
+
+    if (resource->base.pResource) {
+        ID3D11Resource_Release(resource->base.pResource);
+        resource->base.pResource = NULL;
+    }
+    if (has_external_vk) {
+        /* External VkImage/VkDeviceMemory are NOT owned by DXVK; wait until all
+         * queued CS/GPU commands referencing them have completed before freeing
+         * the image and GEM BO, preventing use-after-free corruption during window
+         * dragging and dynamic surface resize/recreation. Skip if device is lost. */
+        if (device->base.pDev1 && SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
+            (void)a740_sync_gpu_done(device);
+        }
+    }
+    if (resource->vk_image != VK_NULL_HANDLE && device->vk_DestroyImage) {
+        device->vk_DestroyImage(device->vk_dev, resource->vk_image, NULL);
+        resource->vk_image = VK_NULL_HANDLE;
+    }
+    if (resource->vk_memory != VK_NULL_HANDLE && device->vk_FreeMemory) {
+        device->vk_FreeMemory(device->vk_dev, resource->vk_memory, NULL);
+        resource->vk_memory = VK_NULL_HANDLE;
+    }
+    if (resource->is_resident && resource->base.hKMAllocation != 0) {
+        a740_evict(device, resource->base.hKMAllocation);
+        resource->is_resident = FALSE;
+    }
+    /* Per WDDM D3D10/D3D11 UMD spec, DestroyResource MUST call pfnDeallocateCb for BOTH
+     * CreateResource and OpenResource so dxgkrnl closes this device's KMT handle and calls
+     * KMD CloseAllocation/DestroyAllocation (otherwise DWM leaks every resized swapchain BO!). */
+    if ((resource->base.hKMAllocation != 0 || resource->base.hKMResource != 0) &&
+        device->base.KTCallbacks.pfnDeallocateCb) {
+        HRESULT hr_dealloc = E_FAIL;
+        if (resource->base.hRTResource.handle != NULL) {
+            D3DDDICB_DEALLOCATE dealloc = {
+                .hResource      = resource->base.hRTResource.handle,
+                .NumAllocations = 0,
+                .HandleList     = NULL,
+            };
+            hr_dealloc = device->base.KTCallbacks.pfnDeallocateCb(device->base.hRTDevice.handle, &dealloc);
+        }
+        if (FAILED(hr_dealloc) && resource->base.hKMAllocation != 0) {
+            D3DDDICB_DEALLOCATE dealloc = {
+                .hResource      = NULL,
+                .NumAllocations = 1,
+                .HandleList     = &resource->base.hKMAllocation,
+            };
+            (void)device->base.KTCallbacks.pfnDeallocateCb(device->base.hRTDevice.handle, &dealloc);
+        }
+    }
+    memset(resource, 0, sizeof(*resource));
+}

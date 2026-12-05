@@ -1,0 +1,3 @@
+LIBRARY adreno740_d3d11umd_x86.dll
+EXPORTS
+    OpenAdapter10_2
