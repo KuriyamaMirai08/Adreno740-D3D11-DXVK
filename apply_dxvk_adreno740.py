@@ -376,6 +376,159 @@ def main() -> None:
         "d3d11_context.cpp: populate forcedCoverageMask spec constant for emulated TIR",
     )
 
+    # 6. Prevent self-deadlocks in DxvkSubmissionQueue and hung fence waiters in DxvkFence
+    #    when the WDDM adapter stops/restarts (Disable-PnpDevice / TDR) and Turnip returns
+    #    VK_ERROR_UNKNOWN or VK_ERROR_DEVICE_LOST from vkWaitSemaphores / vkQueueSubmit.
+    replace_once(
+        root / "src/dxvk/dxvk_queue.cpp",
+        "      // On success, pass it on to the queue thread\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "\n"
+        "        bool doForward = (status == VK_SUCCESS) ||\n"
+        "          (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);\n"
+        "\n"
+        "        if (doForward) {\n"
+        "          m_finishQueue.push(std::move(entry));\n"
+        "        } else {\n"
+        "          Logger::err(str::format(\"DxvkSubmissionQueue: Command submission failed: \", status));\n"
+        "          m_lastError = status;\n"
+        "\n"
+        "          if (status != VK_ERROR_DEVICE_LOST)\n"
+        "            m_device->waitForIdle();\n"
+        "        }\n"
+        "\n"
+        "        m_submitQueue.pop();\n"
+        "        m_submitCond.notify_all();\n"
+        "      }\n",
+        "      // On success, pass it on to the queue thread\n"
+        "      bool doForward = (status == VK_SUCCESS) ||\n"
+        "        (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);\n"
+        "\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "\n"
+        "        if (doForward) {\n"
+        "          m_finishQueue.push(std::move(entry));\n"
+        "        } else {\n"
+        "          Logger::err(str::format(\"DxvkSubmissionQueue: Command submission failed: \", status));\n"
+        "          // Never call m_device->waitForIdle() while holding m_mutex (self-deadlock).\n"
+        "          // Treat any fatal submission error as device lost so WDDM D3D11 UMD recovers.\n"
+        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
+        "        }\n"
+        "\n"
+        "        m_submitQueue.pop();\n"
+        "        m_submitCond.notify_all();\n"
+        "      }\n"
+        "\n"
+        "      if (!doForward && entry.submit.cmdList != nullptr) {\n"
+        "        entry.submit.cmdList->notifyObjects();\n"
+        "        entry.submit.cmdList->reset();\n"
+        "        m_device->recycleCommandList(entry.submit.cmdList);\n"
+        "      }\n",
+        "dxvk_queue.cpp: avoid submitCmdLists waitForIdle self-deadlock and notify dropped cmdLists",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_queue.cpp",
+        "        if (status != VK_SUCCESS) {\n"
+        "          m_lastError = status;\n"
+        "\n"
+        "          if (status != VK_ERROR_DEVICE_LOST)\n"
+        "            m_device->waitForIdle();\n"
+        "        }\n",
+        "        if (status != VK_SUCCESS) {\n"
+        "          // Never call m_device->waitForIdle() inside finishCmdLists(): m_finishQueue\n"
+        "          // still holds this entry until popped below, so waitForIdle() unconditionally\n"
+        "          // self-deadlocks when vkWaitSemaphores returns VK_ERROR_UNKNOWN on adapter stop.\n"
+        "          m_lastError = VK_ERROR_DEVICE_LOST;\n"
+        "        }\n",
+        "dxvk_queue.cpp: avoid finishCmdLists waitForIdle self-deadlock on VK_ERROR_UNKNOWN",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_fence.h",
+        "    bool                            m_running    = false;\n",
+        "    bool                            m_running    = false;\n"
+        "    bool                            m_lost       = false;\n",
+        "dxvk_fence.h: track device-lost fence state",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_fence.cpp",
+        "  void DxvkFence::enqueueWait(uint64_t value, DxvkFenceEvent&& event) {\n"
+        "    if (value > getValue()) {\n"
+        "      std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      m_queue.emplace(value, std::move(event));\n",
+        "  void DxvkFence::enqueueWait(uint64_t value, DxvkFenceEvent&& event) {\n"
+        "    if (value > getValue()) {\n"
+        "      std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      if (m_lost) {\n"
+        "        lock.unlock();\n"
+        "        event();\n"
+        "        return;\n"
+        "      }\n"
+        "      m_queue.emplace(value, std::move(event));\n",
+        "dxvk_fence.cpp: immediately signal enqueueWait once fence is lost",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_fence.cpp",
+        "      if (vr != VK_SUCCESS) {\n"
+        "        Logger::err(str::format(\"Failed to query semaphore value: \", vr));\n"
+        "        return;\n"
+        "      }\n",
+        "      if (vr != VK_SUCCESS) {\n"
+        "        Logger::err(str::format(\"Failed to query semaphore value: \", vr));\n"
+        "        m_lost = true;\n"
+        "        while (!m_queue.empty()) {\n"
+        "          m_queue.top().event();\n"
+        "          m_queue.pop();\n"
+        "        }\n"
+        "        return;\n"
+        "      }\n",
+        "dxvk_fence.cpp: drain queued waiters when vkGetSemaphoreCounterValue fails",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_fence.cpp",
+        "      if (vr != VK_SUCCESS && vr != VK_TIMEOUT) {\n"
+        "        Logger::err(str::format(\"Failed to wait for semaphore: \", vr));\n"
+        "        return;\n"
+        "      }\n",
+        "      if (vr != VK_SUCCESS && vr != VK_TIMEOUT) {\n"
+        "        Logger::err(str::format(\"Failed to wait for semaphore: \", vr));\n"
+        "        lock.lock();\n"
+        "        m_lost = true;\n"
+        "        while (!m_queue.empty()) {\n"
+        "          m_queue.top().event();\n"
+        "          m_queue.pop();\n"
+        "        }\n"
+        "        return;\n"
+        "      }\n",
+        "dxvk_fence.cpp: drain queued waiters when vkWaitSemaphores fails",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_fence.cpp",
+        "  uint64_t DxvkFence::getValue() {\n"
+        "    uint64_t value = 0;\n"
+        "    VkResult vr = m_vkd->vkGetSemaphoreCounterValue(m_vkd->device(), m_semaphore, &value);\n"
+        "    if (vr != VK_SUCCESS) {\n"
+        "      Logger::err(str::format(\"Failed to query semaphore value: \", vr));\n"
+        "    }\n"
+        "    return value;\n"
+        "  }\n",
+        "  uint64_t DxvkFence::getValue() {\n"
+        "    uint64_t value = 0;\n"
+        "    VkResult vr = m_vkd->vkGetSemaphoreCounterValue(m_vkd->device(), m_semaphore, &value);\n"
+        "    if (vr != VK_SUCCESS) {\n"
+        "      Logger::err(str::format(\"Failed to query semaphore value: \", vr));\n"
+        "      return ~0ull;\n"
+        "    }\n"
+        "    return value;\n"
+        "  }\n",
+        "dxvk_fence.cpp: return UINT64_MAX on failed semaphore query per D3D11Fence spec",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 

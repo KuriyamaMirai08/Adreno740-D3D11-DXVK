@@ -161,11 +161,11 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
         A740_WARN("sync_gpu_paced: wait timed out (wait=%lu val=%llu sig=%llu ahead=%u)",
                   (unsigned long)wait, (unsigned long long)wait_val,
                   (unsigned long long)sig_val, run_ahead);
-        if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
-            device->base.presentFenceDisabled = TRUE;
-            tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
-            return D3DDDIERR_DEVICEREMOVED;
-        }
+    }
+    if (device->base.pDev1 && FAILED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+        device->base.presentFenceDisabled = TRUE;
+        tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
+        return D3DDDIERR_DEVICEREMOVED;
     }
     return S_OK;
 }
@@ -252,6 +252,14 @@ HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
                  (unsigned long)hr, (unsigned)src->base.hKMAllocation,
                  dst ? (unsigned)dst->base.hKMAllocation : 0u,
                  (unsigned)pArgs->Flags.Value);
+        if (hr == D3DDDIERR_DEVICEREMOVED ||
+            hr == (HRESULT)0x887A0005L /* DXGI_ERROR_DEVICE_REMOVED */ ||
+            hr == (HRESULT)0x887A0007L /* DXGI_ERROR_DEVICE_RESET */ ||
+            hr == (HRESULT)0xC00002B6L /* STATUS_DEVICE_REMOVED */) {
+            device->base.presentFenceDisabled = TRUE;
+            tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
+            return D3DDDIERR_DEVICEREMOVED;
+        }
         return hr;
     }
 
