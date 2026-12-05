@@ -62,19 +62,25 @@ struct A740VideoProcessorEnum {
 };
 
 struct A740VideoProcessorInputView {
-    A740D11Resource             *pRes;
-    UINT                         mipSlice;
-    UINT                         firstArraySlice;
-    UINT                         arraySize;
-    ID3D11VideoProcessorInputView *dxvkView;
+    A740D11Resource                      *pRes;
+    ID3D11Resource                       *boundResource;
+    ID3D11VideoProcessorEnumerator       *dxvkEnum;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC desc;
+    UINT                                  mipSlice;
+    UINT                                  firstArraySlice;
+    UINT                                  arraySize;
+    ID3D11VideoProcessorInputView        *dxvkView;
 };
 
 struct A740VideoProcessorOutputView {
-    A740D11Resource              *pRes;
-    UINT                          mipSlice;
-    UINT                          firstArraySlice;
-    UINT                          arraySize;
-    ID3D11VideoProcessorOutputView *dxvkView;
+    A740D11Resource                       *pRes;
+    ID3D11Resource                        *boundResource;
+    ID3D11VideoProcessorEnumerator        *dxvkEnum;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc;
+    UINT                                   mipSlice;
+    UINT                                   firstArraySlice;
+    UINT                                   arraySize;
+    ID3D11VideoProcessorOutputView        *dxvkView;
 };
 
 struct A740VideoProcessor {
@@ -788,6 +794,50 @@ static VOID APIENTRY VP_SetStreamRotation(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOP
         dev->pVideoCtx->VideoProcessorSetStreamRotation(vp->dxvkVP, s, en, static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(r));
 }
 
+/* Rebind VideoProcessor views when DXGI RotateResourceIdentities swaps the
+ * underlying DXVK ID3D11Resource* on a FLIP_SEQUENTIAL swapchain backbuffer.
+ * Without this, cached VPOV/VPIV handles keep rendering to the initial VkImage
+ * while rotated backbuffers stay frozen on stale frames (period-N flicker). */
+static void a740_vp_ensure_output_view(A740D11Device *dev, A740VideoProcessorOutputView *v) {
+    if (!dev || !dev->pVideoDev || !v || !v->pRes || !v->dxvkEnum)
+        return;
+    ID3D11Resource *curRes = v->pRes->base.pResource;
+    if (!curRes || (v->dxvkView && v->boundResource == curRes))
+        return;
+    if (v->dxvkView) {
+        v->dxvkView->Release();
+        v->dxvkView = NULL;
+    }
+    v->boundResource = NULL;
+    HRESULT hr = dev->pVideoDev->CreateVideoProcessorOutputView(curRes, v->dxvkEnum, &v->desc, &v->dxvkView);
+    if (SUCCEEDED(hr) && v->dxvkView) {
+        v->boundResource = curRes;
+    } else {
+        A740_ERR("d3d11video: rebind VPOV after rotate failed hr=0x%08lx res=%p",
+                 (unsigned long)hr, (void *)curRes);
+    }
+}
+
+static void a740_vp_ensure_input_view(A740D11Device *dev, A740VideoProcessorInputView *v) {
+    if (!dev || !dev->pVideoDev || !v || !v->pRes || !v->dxvkEnum)
+        return;
+    ID3D11Resource *curRes = v->pRes->base.pResource;
+    if (!curRes || (v->dxvkView && v->boundResource == curRes))
+        return;
+    if (v->dxvkView) {
+        v->dxvkView->Release();
+        v->dxvkView = NULL;
+    }
+    v->boundResource = NULL;
+    HRESULT hr = dev->pVideoDev->CreateVideoProcessorInputView(curRes, v->dxvkEnum, &v->desc, &v->dxvkView);
+    if (SUCCEEDED(hr) && v->dxvkView) {
+        v->boundResource = curRes;
+    } else {
+        A740_ERR("d3d11video: rebind VPIV after rotate failed hr=0x%08lx res=%p",
+                 (unsigned long)hr, (void *)curRes);
+    }
+}
+
 static HRESULT APIENTRY VP_Blt(
     D3D10DDI_HDEVICE hDevice,
     D3D11_1DDI_HVIDEOPROCESSOR hVP,
@@ -801,6 +851,8 @@ static HRESULT APIENTRY VP_Blt(
     A740VideoProcessorOutputView *outV = static_cast<A740VideoProcessorOutputView *>(hOutputView.pDrvPrivate);
     if (!dev || !vp || !outV || !pStreams || StreamCount == 0u)
         return E_INVALIDARG;
+
+    a740_vp_ensure_output_view(dev, outV);
 
     if (!dev->pVideoCtx || !vp->dxvkVP || !outV->dxvkView)
         return E_FAIL;
@@ -819,6 +871,8 @@ static HRESULT APIENTRY VP_Blt(
         streams[i].InputFrameOrField = pStreams[i].InputFrameOrField;
         A740VideoProcessorInputView *inV =
             static_cast<A740VideoProcessorInputView *>(pStreams[i].hInputSurface.pDrvPrivate);
+        if (inV)
+            a740_vp_ensure_input_view(dev, inV);
         streams[i].pInputSurface = inV ? inV->dxvkView : NULL;
         if (!streams[i].pInputSurface)
             streams[i].Enable = FALSE;
@@ -864,17 +918,22 @@ static HRESULT APIENTRY VP_CreateInputView(
 
     A740VideoProcessorEnum *e = static_cast<A740VideoProcessorEnum *>(p->hDrvVideoProcessorEnum.pDrvPrivate);
     if (dev && dev->pVideoDev && v->pRes && v->pRes->base.pResource && e && e->dxvkEnum) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC d = {};
-        d.FourCC               = p->FourCC;
-        d.ViewDimension        = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        d.Texture2D.MipSlice   = p->MipSlice;
-        d.Texture2D.ArraySlice = p->FirstArraySlice;
-        HRESULT hr = dev->pVideoDev->CreateVideoProcessorInputView(v->pRes->base.pResource, e->dxvkEnum, &d, &v->dxvkView);
+        memset(&v->desc, 0, sizeof(v->desc));
+        v->desc.FourCC               = p->FourCC;
+        v->desc.ViewDimension        = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        v->desc.Texture2D.MipSlice   = p->MipSlice;
+        v->desc.Texture2D.ArraySlice = p->FirstArraySlice;
+        v->dxvkEnum                  = e->dxvkEnum;
+        v->dxvkEnum->AddRef();
+        HRESULT hr = dev->pVideoDev->CreateVideoProcessorInputView(v->pRes->base.pResource, v->dxvkEnum, &v->desc, &v->dxvkView);
         if (FAILED(hr) || !v->dxvkView) {
+            v->dxvkEnum->Release();
+            v->dxvkEnum = NULL;
             A740_ERR("d3d11video: DXVK CreateVideoProcessorInputView failed hr=0x%08lx fmt=%u %ux%u",
                      (unsigned long)hr, (unsigned)v->pRes->base.Format, v->pRes->base.Width, v->pRes->base.Height);
             return FAILED(hr) ? hr : E_FAIL;
         }
+        v->boundResource = v->pRes->base.pResource;
     }
     return S_OK;
 }
@@ -882,10 +941,17 @@ static HRESULT APIENTRY VP_CreateInputView(
 static VOID APIENTRY VP_DestroyInputView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSORINPUTVIEW h) {
     (void)d;
     A740VideoProcessorInputView *v = static_cast<A740VideoProcessorInputView *>(h.pDrvPrivate);
-    if (v && v->dxvkView) {
+    if (!v)
+        return;
+    if (v->dxvkView) {
         v->dxvkView->Release();
         v->dxvkView = NULL;
     }
+    if (v->dxvkEnum) {
+        v->dxvkEnum->Release();
+        v->dxvkEnum = NULL;
+    }
+    v->boundResource = NULL;
 }
 
 static SIZE_T APIENTRY VP_CalcPrivateOutputViewSize(
@@ -912,22 +978,27 @@ static HRESULT APIENTRY VP_CreateOutputView(
 
     A740VideoProcessorEnum *e = static_cast<A740VideoProcessorEnum *>(p->hDrvVideoProcessorEnum.pDrvPrivate);
     if (dev && dev->pVideoDev && v->pRes && v->pRes->base.pResource && e && e->dxvkEnum) {
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC d = {};
+        memset(&v->desc, 0, sizeof(v->desc));
         if (v->pRes->base.ArraySize > 1u || p->FirstArraySlice > 0u) {
-            d.ViewDimension                  = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-            d.Texture2DArray.MipSlice        = p->MipSlice;
-            d.Texture2DArray.FirstArraySlice = p->FirstArraySlice;
-            d.Texture2DArray.ArraySize       = v->arraySize;
+            v->desc.ViewDimension                  = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+            v->desc.Texture2DArray.MipSlice        = p->MipSlice;
+            v->desc.Texture2DArray.FirstArraySlice = p->FirstArraySlice;
+            v->desc.Texture2DArray.ArraySize       = v->arraySize;
         } else {
-            d.ViewDimension      = D3D11_VPOV_DIMENSION_TEXTURE2D;
-            d.Texture2D.MipSlice = p->MipSlice;
+            v->desc.ViewDimension      = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            v->desc.Texture2D.MipSlice = p->MipSlice;
         }
-        HRESULT hr = dev->pVideoDev->CreateVideoProcessorOutputView(v->pRes->base.pResource, e->dxvkEnum, &d, &v->dxvkView);
+        v->dxvkEnum = e->dxvkEnum;
+        v->dxvkEnum->AddRef();
+        HRESULT hr = dev->pVideoDev->CreateVideoProcessorOutputView(v->pRes->base.pResource, v->dxvkEnum, &v->desc, &v->dxvkView);
         if (FAILED(hr) || !v->dxvkView) {
+            v->dxvkEnum->Release();
+            v->dxvkEnum = NULL;
             A740_ERR("d3d11video: DXVK CreateVideoProcessorOutputView failed hr=0x%08lx fmt=%u %ux%u",
                      (unsigned long)hr, (unsigned)v->pRes->base.Format, v->pRes->base.Width, v->pRes->base.Height);
             return FAILED(hr) ? hr : E_FAIL;
         }
+        v->boundResource = v->pRes->base.pResource;
     }
     return S_OK;
 }
@@ -935,10 +1006,17 @@ static HRESULT APIENTRY VP_CreateOutputView(
 static VOID APIENTRY VP_DestroyOutputView(D3D10DDI_HDEVICE d, D3D11_1DDI_HVIDEOPROCESSOROUTPUTVIEW h) {
     (void)d;
     A740VideoProcessorOutputView *v = static_cast<A740VideoProcessorOutputView *>(h.pDrvPrivate);
-    if (v && v->dxvkView) {
+    if (!v)
+        return;
+    if (v->dxvkView) {
         v->dxvkView->Release();
         v->dxvkView = NULL;
     }
+    if (v->dxvkEnum) {
+        v->dxvkEnum->Release();
+        v->dxvkEnum = NULL;
+    }
+    v->boundResource = NULL;
 }
 
 static VOID APIENTRY VP_InputViewHazard(
