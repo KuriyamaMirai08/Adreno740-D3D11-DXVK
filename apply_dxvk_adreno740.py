@@ -529,6 +529,180 @@ def main() -> None:
         "dxvk_fence.cpp: return UINT64_MAX on failed semaphore query per D3D11Fence spec",
     )
 
+    # 7. Prevent permanent UI thread deadlocks (ShellHost / DComp / XAML / Taskmgr)
+    #    when a WDDM TDR or adapter restart causes DxvkCsThread::threadFunc() to
+    #    catch a DxvkError and exit: mark device lost, clear pending chunks, and
+    #    wake all current/future synchronize()/injectChunk() waiters immediately.
+    replace_once(
+        root / "src/dxvk/dxvk_queue.h",
+        "    VkResult getLastError() const {\n"
+        "      return m_lastError.load();\n"
+        "    }\n",
+        "    VkResult getLastError() const {\n"
+        "      return m_lastError.load();\n"
+        "    }\n"
+        "\n"
+        "    void markDeviceLost() {\n"
+        "      m_lastError.store(VK_ERROR_DEVICE_LOST);\n"
+        "    }\n",
+        "dxvk_queue.h: add markDeviceLost() helper",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_device.h",
+        "    VkResult getDeviceStatus() const {\n"
+        "      return m_submissionQueue.getLastError();\n"
+        "    }\n",
+        "    VkResult getDeviceStatus() const {\n"
+        "      return m_submissionQueue.getLastError();\n"
+        "    }\n"
+        "\n"
+        "    void markDeviceLost() {\n"
+        "      m_submissionQueue.markDeviceLost();\n"
+        "    }\n",
+        "dxvk_device.h: add markDeviceLost() helper",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.h",
+        "    std::atomic<bool>           m_stopped     = { false };\n"
+        "    std::atomic<bool>           m_hasHighPrio = { false };\n",
+        "    std::atomic<bool>           m_stopped     = { false };\n"
+        "    std::atomic<bool>           m_failed      = { false };\n"
+        "    std::atomic<bool>           m_hasHighPrio = { false };\n",
+        "dxvk_cs.h: track CS thread abnormal exit state",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.cpp",
+        "  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {\n"
+        "    uint64_t seq;\n"
+        "\n"
+        "    { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      seq = ++m_queueOrdered.seqDispatch;\n",
+        "  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {\n"
+        "    if (unlikely(m_failed.load()))\n"
+        "      return m_seqOrdered.load();\n"
+        "\n"
+        "    uint64_t seq;\n"
+        "\n"
+        "    { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      if (unlikely(m_failed.load()))\n"
+        "        return m_seqOrdered.load();\n"
+        "\n"
+        "      seq = ++m_queueOrdered.seqDispatch;\n",
+        "dxvk_cs.cpp: drop chunks immediately if CS thread already failed",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.cpp",
+        "  void DxvkCsThread::injectChunk(DxvkCsQueue queue, DxvkCsChunkRef&& chunk, bool synchronize) {\n"
+        "    uint64_t timeline = 0u;\n"
+        "\n"
+        "    { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      auto& q = getQueue(queue);\n",
+        "  void DxvkCsThread::injectChunk(DxvkCsQueue queue, DxvkCsChunkRef&& chunk, bool synchronize) {\n"
+        "    if (unlikely(m_failed.load()))\n"
+        "      return;\n"
+        "\n"
+        "    uint64_t timeline = 0u;\n"
+        "\n"
+        "    { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "      if (unlikely(m_failed.load()))\n"
+        "        return;\n"
+        "\n"
+        "      auto& q = getQueue(queue);\n",
+        "dxvk_cs.cpp: skip injectChunk if CS thread already failed",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.cpp",
+        "      m_condOnSync.wait(lock, [this, queue, timeline] {\n"
+        "        return getCounter(queue).load() >= timeline;\n"
+        "      });\n",
+        "      m_condOnSync.wait(lock, [this, queue, timeline] {\n"
+        "        return m_failed.load() || getCounter(queue).load() >= timeline;\n"
+        "      });\n",
+        "dxvk_cs.cpp: unblock injectChunk waiter if CS thread fails",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.cpp",
+        "  void DxvkCsThread::synchronize(uint64_t seq) {\n"
+        "    // Avoid locking if we know the sync is a no-op, may\n"
+        "    // reduce overhead if this is being called frequently\n"
+        "    if (seq > m_seqOrdered.load()) {\n"
+        "      // We don't need to lock the queue here, if synchronization\n"
+        "      // happens while another thread is submitting then there is\n"
+        "      // an inherent race anyway\n"
+        "      if (seq == SynchronizeAll)\n"
+        "        seq = m_queueOrdered.seqDispatch;\n"
+        "\n"
+        "      auto t0 = dxvk::high_resolution_clock::now();\n"
+        "\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_counterMutex);\n"
+        "        m_condOnSync.wait(lock, [this, seq] {\n"
+        "          return m_seqOrdered.load() >= seq;\n"
+        "        });\n"
+        "      }\n",
+        "  void DxvkCsThread::synchronize(uint64_t seq) {\n"
+        "    if (unlikely(m_failed.load()))\n"
+        "      return;\n"
+        "\n"
+        "    // Avoid locking if we know the sync is a no-op, may\n"
+        "    // reduce overhead if this is being called frequently\n"
+        "    if (seq > m_seqOrdered.load()) {\n"
+        "      // We don't need to lock the queue here, if synchronization\n"
+        "      // happens while another thread is submitting then there is\n"
+        "      // an inherent race anyway\n"
+        "      if (seq == SynchronizeAll)\n"
+        "        seq = m_queueOrdered.seqDispatch;\n"
+        "\n"
+        "      auto t0 = dxvk::high_resolution_clock::now();\n"
+        "\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_counterMutex);\n"
+        "        m_condOnSync.wait(lock, [this, seq] {\n"
+        "          return m_failed.load() || m_seqOrdered.load() >= seq;\n"
+        "        });\n"
+        "      }\n",
+        "dxvk_cs.cpp: unblock synchronize waiter if CS thread fails",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_cs.cpp",
+        "    } catch (const DxvkError& e) {\n"
+        "      Logger::err(\"Exception on CS thread!\");\n"
+        "      Logger::err(e.message());\n"
+        "    }\n"
+        "  }\n",
+        "    } catch (const DxvkError& e) {\n"
+        "      Logger::err(\"Exception on CS thread!\");\n"
+        "      Logger::err(e.message());\n"
+        "      m_device->markDeviceLost();\n"
+        "    } catch (...) {\n"
+        "      Logger::err(\"Unknown exception on CS thread!\");\n"
+        "      m_device->markDeviceLost();\n"
+        "    }\n"
+        "\n"
+        "    ordered.clear();\n"
+        "    highPrio.clear();\n"
+        "\n"
+        "    if (!m_stopped.load()) {\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "        m_failed.store(true);\n"
+        "        m_queueOrdered.queue.clear();\n"
+        "        m_queueHighPrio.queue.clear();\n"
+        "      }\n"
+        "      { std::lock_guard lock(m_counterMutex);\n"
+        "        m_seqOrdered.store(~0ull);\n"
+        "        m_seqHighPrio.store(~0ull);\n"
+        "        m_condOnSync.notify_all();\n"
+        "      }\n"
+        "    }\n"
+        "  }\n",
+        "dxvk_cs.cpp: mark device lost and wake sync waiters on CS thread exception",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 
