@@ -16,6 +16,7 @@ EXTRA_LDFLAGS ?=
 
 CC := $(PREFIX)-clang
 CXX := $(PREFIX)-clang++
+WINDRES := $(PREFIX)-windres
 AR := llvm-ar
 STRIP := llvm-strip
 GLSLANG ?= glslangValidator
@@ -321,8 +322,11 @@ $(BUILD_DIR)/dist/$(UMD_NAME).dll: $(BUILD_DIR)/$(UMD_NAME).dll | $(BUILD_DIR)/d
 	cp $< $@
 	$(STRIP) --strip-debug $@
 
-$(BUILD_DIR)/$(UMD_NAME).dll: $(DXVK_SHADER_HEADERS) $(UMD_C_OBJS) $(UMD_CXX_OBJS) $(BUILD_DIR)/triton.a $(BUILD_DIR)/dxvk-d3d11.a $(BUILD_DIR)/dxvk-dxgi.a $(BUILD_DIR)/dxvk.a $(DEF_FILE) | $(BUILD_DIR)
-	$(CXX) -o $@ $(UMD_C_OBJS) $(UMD_CXX_OBJS) $(BUILD_DIR)/triton.a $(BUILD_DIR)/dxvk-d3d11.a $(BUILD_DIR)/dxvk-dxgi.a $(BUILD_DIR)/dxvk.a $(DEF_FILE) $(LDFLAGS)
+$(BUILD_DIR)/$(UMD_NAME).dll: $(DXVK_SHADER_HEADERS) $(UMD_C_OBJS) $(UMD_CXX_OBJS) $(BUILD_DIR)/a740_d3d11umd.res $(BUILD_DIR)/triton.a $(BUILD_DIR)/dxvk-d3d11.a $(BUILD_DIR)/dxvk-dxgi.a $(BUILD_DIR)/dxvk.a $(DEF_FILE) | $(BUILD_DIR)
+	$(CXX) -o $@ $(UMD_C_OBJS) $(UMD_CXX_OBJS) $(BUILD_DIR)/a740_d3d11umd.res $(BUILD_DIR)/triton.a $(BUILD_DIR)/dxvk-d3d11.a $(BUILD_DIR)/dxvk-dxgi.a $(BUILD_DIR)/dxvk.a $(DEF_FILE) $(LDFLAGS)
+
+$(BUILD_DIR)/a740_d3d11umd.res: a740_d3d11umd.rc | $(BUILD_DIR)
+	$(WINDRES) -O res -o $@ $<
 
 $(BUILD_DIR)/triton.a: $(TRITON_OBJS)
 	$(AR) rcs $@ $^
