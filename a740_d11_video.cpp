@@ -143,17 +143,41 @@ static bool a740_video_decode_enabled(void) {
     return s_cached != 0;
 }
 
+static bool a740_video_av1_dxva_enabled(void) {
+    static int s_cached = -1;
+    if (s_cached < 0) {
+        char buf[16];
+        /* Microsoft DXVA AV1 supplies raw tile payloads without OBU_FRAME_HEADER;
+         * SM8550 Iris v3 is a stateful frame-level OBU decoder (full AV1 HW
+         * decode is exposed via WinQcomIrisMft Media Foundation MFT). Keep
+         * tile-only DXVA AV1 opt-in so browsers/players never render green frames. */
+        DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ENABLE_AV1_DXVA", buf, sizeof(buf));
+        s_cached = (n > 0 && buf[0] == '1') ? 1 : 0;
+    }
+    return s_cached != 0;
+}
+
+static UINT a740_video_active_profile_count(void) {
+    if (!a740_video_decode_enabled())
+        return 0u;
+    /* Profiles 0..5: H.264 (NoFGT/FGT), HEVC (Main/Main10), VP9 (Profile 0/2).
+     * Profile 6 (AV1 DXVA tile-only) is opt-in only. */
+    return a740_video_av1_dxva_enabled() ? A740_VIDEO_PROFILE_COUNT : (A740_VIDEO_PROFILE_COUNT - 1u);
+}
+
 static VOID APIENTRY Video_GetDecoderProfileCount(D3D10DDI_HDEVICE hDevice, UINT *pCount) {
     (void)hDevice;
     if (pCount)
-        *pCount = a740_video_decode_enabled() ? A740_VIDEO_PROFILE_COUNT : 0u;
+        *pCount = a740_video_active_profile_count();
 }
 
 static VOID APIENTRY Video_GetDecoderProfile(D3D10DDI_HDEVICE hDevice, UINT Index, GUID *pGuid) {
     (void)hDevice;
     if (!pGuid)
         return;
-    const A740Guid16 *g = a740_d11_video_profile_at(Index);
+    const A740Guid16 *g = (Index < a740_video_active_profile_count())
+                              ? a740_d11_video_profile_at(Index)
+                              : NULL;
     if (g)
         memcpy(pGuid, g, sizeof(*pGuid));
     else
@@ -164,8 +188,16 @@ static VOID APIENTRY Video_CheckDecoderFormat(
     D3D10DDI_HDEVICE hDevice, const GUID *pGuid, DXGI_FORMAT Format, BOOL *pSupported)
 {
     (void)hDevice;
-    if (pSupported)
-        *pSupported = a740_d11_video_format_supported(pGuid, (uint32_t)Format) ? TRUE : FALSE;
+    if (!pSupported)
+        return;
+    uint32_t codec = 0xFFFFFFFFu;
+    if (!a740_video_decode_enabled() ||
+        !a740_d11_video_profile_to_codec(pGuid, &codec, NULL) ||
+        (codec == A740_IRIS_CODEC_AV1 && !a740_video_av1_dxva_enabled())) {
+        *pSupported = FALSE;
+        return;
+    }
+    *pSupported = a740_d11_video_format_supported(pGuid, (uint32_t)Format) ? TRUE : FALSE;
 }
 
 static VOID APIENTRY Video_GetDecoderConfigCount(
