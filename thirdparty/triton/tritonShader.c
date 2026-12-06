@@ -139,7 +139,7 @@ static void tritonCreateShaderCommon(D3D10DDI_HDEVICE hDevice, TRITON_SHADER_KIN
     s->pBytecode      = NULL;
     s->cbBytecode     = 0;
     s->u.pDeviceChild = NULL;
-    s->cookie         = ++pD->nextShaderCookie;
+    s->cookie         = (UINT64)InterlockedIncrement64(&pD->nextShaderCookie);
 
     const SIZE_T cbTokens = tritonShaderTokenBytes(pShaderCode);
     /* Compute shaders have no input/output signature; HS/DS carry an
@@ -521,7 +521,7 @@ tritonCreateGSWithSO_11(D3D10DDI_HDEVICE hDevice,
     s->pBytecode      = NULL;
     s->cbBytecode     = 0;
     s->u.pDeviceChild = NULL;
-    s->cookie         = ++pD->nextShaderCookie;
+    s->cookie         = (UINT64)InterlockedIncrement64(&pD->nextShaderCookie);
     /* ID3D11Device1::CreateGeometryShaderWithStreamOutput mandates
      * non-NULL bytecode; SO-alias shaders (no bytecode, decls only) have
      * no equivalent. */
@@ -720,24 +720,25 @@ void tritonResolveInputLayout(PTRITON_DEVICE pD)
         tritonUnbindReconVs(pD);
         return;
     }
-    if (e->pLayout && e->LayoutVsCookie == vs->cookie) {
-        ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, e->pLayout);
-        /* Bind the format-reconciled VS if this layout needed one; otherwise
-         * re-assert the app's VS, so a reconciled VS left bound for a previous
-         * layout does not leak into this draw. */
-        ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
-            e->pReconVS ? e->pReconVS : vs->u.pVS, NULL, 0);
-        pD->pBoundReconVS = e->pReconVS;
-        return;
-    }
-    if (e->pLayout) {
-        ID3D11InputLayout_Release(e->pLayout);
-        e->pLayout = NULL;
-        e->LayoutVsCookie = 0;
-    }
-    if (e->pReconVS) {
-        ID3D11VertexShader_Release(e->pReconVS);
-        e->pReconVS = NULL;
+    /* Check 8-entry LRU cache keyed by VS cookie (index 0 = MRU). */
+    for (UINT i = 0; i < e->cacheCount; ++i) {
+        if (e->cache[i].vsCookie == vs->cookie && e->cache[i].pLayout) {
+            if (i > 0) {
+                TRITON_LAYOUT_CACHE_ENTRY hit = e->cache[i];
+                memmove(&e->cache[1], &e->cache[0], i * sizeof(hit));
+                e->cache[0] = hit;
+            }
+            ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, e->cache[0].pLayout);
+            /* Skip redundant VSSetShader when neither the currently bound VS nor
+             * this cached entry uses a reconciled VS copy (the app's VS is already
+             * bound on the context). */
+            if (pD->pBoundReconVS != e->cache[0].pReconVS) {
+                ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+                    e->cache[0].pReconVS ? e->cache[0].pReconVS : vs->u.pVS, NULL, 0);
+                pD->pBoundReconVS = e->cache[0].pReconVS;
+            }
+            return;
+        }
     }
 
     TritonDxbcSig sigs[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT * 2];
@@ -807,6 +808,7 @@ void tritonResolveInputLayout(PTRITON_DEVICE pD)
         if (reg >= 32) continue;
         compReg[reg] = tritonDxgiFormatComp((UINT)e->pElements[i].Format);
     }
+    ID3D11VertexShader *newReconVS = NULL;
     {
         SIZE_T cbRecon = 0;
         void *pRecon = NULL;
@@ -817,10 +819,10 @@ void tritonResolveInputLayout(PTRITON_DEVICE pD)
                                                compReg, &cbRecon);
         if (pRecon) {
             HRESULT hrv = ID3D11Device1_CreateVertexShader(pD->pDev1, pRecon, cbRecon,
-                                                           NULL, &e->pReconVS);
+                                                           NULL, &newReconVS);
             if (FAILED(hrv)) {
                 TR_LOG("ResolveInputLayout: reconciled CreateVertexShader failed 0x%08lx", hrv);
-                e->pReconVS = NULL;
+                newReconVS = NULL;
             }
             HeapFree(GetProcessHeap(), 0, pRecon);
         }
@@ -841,26 +843,45 @@ void tritonResolveInputLayout(PTRITON_DEVICE pD)
         if (pSynthBc) { pSigBc = pSynthBc; cbSigBc = cbSynth; }
     }
 
+    ID3D11InputLayout *newLayout = NULL;
     HRESULT hr = ID3D11Device1_CreateInputLayout(pD->pDev1, descs, e->NumElements,
-                                                 pSigBc, cbSigBc, &e->pLayout);
+                                                 pSigBc, cbSigBc, &newLayout);
     if (pSynthBc)
         HeapFree(GetProcessHeap(), 0, pSynthBc);
     if (FAILED(hr)) {
         TR_LOG("ResolveInputLayout: CreateInputLayout failed 0x%08lx", hr);
-        e->pLayout = NULL;
-        e->LayoutVsCookie = 0;
-        if (e->pReconVS) {
-            ID3D11VertexShader_Release(e->pReconVS);
-            e->pReconVS = NULL;
+        if (newReconVS) {
+            ID3D11VertexShader_Release(newReconVS);
+            newReconVS = NULL;
         }
         tritonUnbindReconVs(pD);
         return;
     }
-    e->LayoutVsCookie = vs->cookie;
-    ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, e->pLayout);
-    ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
-        e->pReconVS ? e->pReconVS : vs->u.pVS, NULL, 0);
-    pD->pBoundReconVS = e->pReconVS;
+
+    /* Insert into MRU slot 0, evicting LRU tail if full. */
+    if (e->cacheCount >= TRITON_LAYOUT_CACHE_SIZE) {
+        TRITON_LAYOUT_CACHE_ENTRY *ev = &e->cache[TRITON_LAYOUT_CACHE_SIZE - 1u];
+        if (ev->pReconVS && pD->pBoundReconVS == ev->pReconVS)
+            tritonUnbindReconVs(pD);
+        if (ev->pLayout)  ID3D11InputLayout_Release(ev->pLayout);
+        if (ev->pReconVS) ID3D11VertexShader_Release(ev->pReconVS);
+        e->cacheCount = TRITON_LAYOUT_CACHE_SIZE - 1u;
+    }
+    if (e->cacheCount > 0) {
+        memmove(&e->cache[1], &e->cache[0],
+                e->cacheCount * sizeof(TRITON_LAYOUT_CACHE_ENTRY));
+    }
+    e->cache[0].pLayout  = newLayout;
+    e->cache[0].pReconVS = newReconVS;
+    e->cache[0].vsCookie = vs->cookie;
+    e->cacheCount++;
+
+    ID3D11DeviceContext1_IASetInputLayout(pD->pCtx1, newLayout);
+    if (pD->pBoundReconVS != newReconVS) {
+        ID3D11DeviceContext1_VSSetShader(pD->pCtx1,
+            newReconVS ? newReconVS : vs->u.pVS, NULL, 0);
+        pD->pBoundReconVS = newReconVS;
+    }
 }
 
 /* The 10.x variant — no per-entry Stream, just one stride. Upgrade to

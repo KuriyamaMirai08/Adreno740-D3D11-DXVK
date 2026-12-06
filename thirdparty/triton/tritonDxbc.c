@@ -259,6 +259,11 @@ static void dxbcHash(const void *pvData, uint32_t cbData, uint8_t pabDigest[16])
     memcpy(pabDigest, ctx.buf, 16);
 }
 
+void tritonDxbcComputeHash(const void *pvData, uint32_t cbData, uint8_t pabDigest[16])
+{
+    dxbcHash(pvData, cbData, pabDigest);
+}
+
 /* ---------- Byte writer ----------
  *
  * Append-only, pre-sized. Worst-case output for SM5 with 32 inputs +

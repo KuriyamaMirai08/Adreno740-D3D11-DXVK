@@ -63,6 +63,8 @@ static void a740_flush_context_impl(A740D11Device *device) {
     } else {
         ID3D11DeviceContext1_Flush(device->base.pCtx1);
     }
+    if (device->retired_count > 0u)
+        a740_reap_retired_vk(device, FALSE);
     tritonPerformAmortizedProcessing(&device->base);
 }
 
@@ -93,11 +95,14 @@ static VOID APIENTRY a740_release_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HR
             tritonSetError(&device->base, (HRESULT)0x88760870L /* D3DDDIERR_DEVICEREMOVED */);
             return;
         }
+        /* Non-blocking flush into KMD RING[2] FIFO stamps Bo->LastFence without
+         * stalling the producer CPU thread on KeyedMutex release! */
         if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
             device->base.pCtx1) {
             ID3D11DeviceContext1_Flush(device->base.pCtx1);
         }
-        (void)a740_sync_gpu_done(device);
+        if (device->retired_count > 0u)
+            a740_reap_retired_vk(device, FALSE);
     }
 }
 
@@ -124,11 +129,22 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
             Sleep(1);
         }
 
+        /* Drain deferred external VkImage/VkDeviceMemory retirements completely before
+         * releasing DXVK device/fence or destroying VkInstance. */
+        if (device->retire_lock_init && device->retired_count > 0u) {
+            if (device->base.pDev1 && SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+                (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
+                (void)a740_sync_gpu_done(device);
+            }
+            a740_reap_retired_vk(device, TRUE);
+        }
+
         EnterCriticalSection(&device->base.presentLock);
         device->base.presentFenceReady = FALSE;
         device->base.presentFenceDisabled = TRUE;
         if (device->base.pBlitVS)      { ID3D11VertexShader_Release(device->base.pBlitVS);      device->base.pBlitVS = NULL; }
         if (device->base.pBlitPS)      { ID3D11PixelShader_Release(device->base.pBlitPS);       device->base.pBlitPS = NULL; }
+        if (device->pBlitPSRot)        { ID3D11PixelShader_Release(device->pBlitPSRot);         device->pBlitPSRot = NULL; }
         if (device->base.pBlitSampler) { ID3D11SamplerState_Release(device->base.pBlitSampler); device->base.pBlitSampler = NULL; }
         if (device->base.pBlitCB)      { ID3D11Buffer_Release(device->base.pBlitCB);            device->base.pBlitCB = NULL; }
         if (device->base.pPresentFence) {
@@ -150,6 +166,16 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
         device->base.pPresentFence = NULL;
     }
 
+    if (device->retire_lock_init) {
+        a740_reap_retired_vk(device, TRUE);
+        DeleteCriticalSection(&device->retire_lock);
+        device->retire_lock_init = FALSE;
+    }
+
+    if (device->pVideoCtx1) {
+        ID3D11VideoContext1_Release(device->pVideoCtx1);
+        device->pVideoCtx1 = NULL;
+    }
     if (device->pVideoCtx) {
         ID3D11VideoContext_Release(device->pVideoCtx);
         device->pVideoCtx = NULL;
@@ -235,6 +261,8 @@ HRESULT APIENTRY a740_create_device(
                              sizeof(device->base.KTCallbacks.pfnGetResourcePresentPrivateDriverDataCb);
                 break;
             case D3DWDDM2_1_DDI_INTERFACE_VERSION:
+            case D3DWDDM2_2_DDI_INTERFACE_VERSION:
+            case D3DWDDM2_3_DDI_INTERFACE_VERSION:
                 kt_copy_sz = offsetof(D3DDDI_DEVICECALLBACKS, pfnReleaseResourceCb) +
                              sizeof(device->base.KTCallbacks.pfnReleaseResourceCb);
                 break;
@@ -270,7 +298,11 @@ HRESULT APIENTRY a740_create_device(
         .applicationVersion = 1,
         .pEngineName        = "Adreno740 DXVK UMD",
         .engineVersion      = VK_MAKE_API_VERSION(0, 2, 13, 0),
+#ifdef VK_API_VERSION_1_4
+        .apiVersion         = VK_API_VERSION_1_4,
+#else
         .apiVersion         = VK_API_VERSION_1_3,
+#endif
     };
     VkInstanceCreateInfo inst_info = {
         .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -357,9 +389,11 @@ HRESULT APIENTRY a740_create_device(
         hr = ID3D11DeviceContext_QueryInterface(raw_ctx, &IID_ID3D11DeviceContext3, (void **)&device->base.pCtx3);
     if (SUCCEEDED(hr))
         hr = ID3D11DeviceContext_QueryInterface(raw_ctx, &IID_ID3D11DeviceContext4, (void **)&device->base.pCtx4);
-    /* Optional DXVK GPU VideoContext */
+    /* Optional DXVK GPU VideoContext + VideoContext1 (for HDR10 / BT.2020 colorspace) */
     if (FAILED(ID3D11DeviceContext_QueryInterface(raw_ctx, &IID_ID3D11VideoContext, (void **)&device->pVideoCtx)))
         device->pVideoCtx = NULL;
+    if (FAILED(ID3D11DeviceContext_QueryInterface(raw_ctx, &IID_ID3D11VideoContext1, (void **)&device->pVideoCtx1)))
+        device->pVideoCtx1 = NULL;
     ID3D11DeviceContext_Release(raw_ctx);
 
     if (FAILED(hr) || !device->base.pDev1 || !device->base.pCtx1) {
@@ -445,6 +479,13 @@ HRESULT APIENTRY a740_create_device(
             pArgs->pWDDM2_1DeviceFuncs->pfnDestroyDevice   = a740_destroy_device;
             pArgs->pWDDM2_1DeviceFuncs->pfnFlush           = a740_flush_wddm2_0;
             pArgs->pWDDM2_1DeviceFuncs->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_release_resource;
+            break;
+        case D3DWDDM2_2_DDI_INTERFACE_VERSION:
+        case D3DWDDM2_3_DDI_INTERFACE_VERSION:
+            tritonFillWDDM2_2DeviceFuncs(pArgs->pWDDM2_2DeviceFuncs);
+            pArgs->pWDDM2_2DeviceFuncs->pfnDestroyDevice   = a740_destroy_device;
+            pArgs->pWDDM2_2DeviceFuncs->pfnFlush           = a740_flush_wddm2_0;
+            pArgs->pWDDM2_2DeviceFuncs->pfnReleaseResource = (PFND3DWDDM2_1DDI_SYNC_TOKEN)a740_release_resource;
             break;
         default:
             A740_ERR("CreateDevice: unsupported DDI interface 0x%x", pArgs->Interface);
@@ -582,6 +623,8 @@ HRESULT APIENTRY a740_create_device(
     InitializeCriticalSection(&device->base.presentLock);
     InitializeCriticalSection(&device->base.kmCtxLock);
     device->base.presentLockInit = TRUE;
+    InitializeCriticalSection(&device->retire_lock);
+    device->retire_lock_init = TRUE;
 
     A740_INFO("CreateDevice: Adreno 740 Pure-DXVK ready (if=0x%x ver=0x%x dxgi=%s presCb=%p FL=0x%x video=%d)",
               pArgs->Interface, pArgs->Version, dxgi_tier, (void *)device->base.pfnPresentCb,

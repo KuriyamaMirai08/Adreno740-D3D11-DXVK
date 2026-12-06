@@ -175,11 +175,14 @@ HRESULT a740_sync_gpu_done(A740D11Device *device) {
 }
 
 /* =========================================================================
- * DXGI Present
+ * DXGI Present / Present1
  * ========================================================================= */
-HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
+static HRESULT a740_dxgi_present_common(
+    const DXGI_DDI_ARG_PRESENT *pArgs,
+    BOOLEAN optimize_for_composition)
+{
     if (!pArgs || !pArgs->hDevice) {
-        A740_ERR("Present: E_INVALIDARG (pArgs=%p)", (void *)pArgs);
+        A740_ERR("Present: E_INVALIDARG (pArgs=%p)", (const void *)pArgs);
         return E_INVALIDARG;
     }
 
@@ -227,10 +230,11 @@ HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
         hr = a740_ensure_km_context_locked(device);
         if (SUCCEEDED(hr)) {
             DXGIDDICB_PRESENT cb = {0};
-            cb.hSrcAllocation = src->base.hKMAllocation;
-            cb.hDstAllocation = dst ? dst->base.hKMAllocation : 0; /* Supports DWM Blt-Present! */
-            cb.pDXGIContext   = pArgs->pDXGIContext;
-            cb.hContext       = device->base.hKMContext;
+            cb.hSrcAllocation          = src->base.hKMAllocation;
+            cb.hDstAllocation          = dst ? dst->base.hKMAllocation : 0; /* Supports DWM Blt-Present! */
+            cb.pDXGIContext            = pArgs->pDXGIContext;
+            cb.hContext                = device->base.hKMContext;
+            cb.bOptimizeForComposition = optimize_for_composition;
             hr = device->base.pfnPresentCb(device->base.hRTDevice.handle, &cb);
             if (hr != S_OK && SUCCEEDED(hr)) {
                 A740_WARN("PresentCb returned status hr=0x%08lx src=0x%x dst=0x%x fl=0x%x",
@@ -263,12 +267,21 @@ HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
         return hr;
     }
 
+    if (device->retired_count > 0u)
+        a740_reap_retired_vk(device, FALSE);
+
     tritonPerformAmortizedProcessing(&device->base);
     return hr;
 }
 
+HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
+    return a740_dxgi_present_common(pArgs, FALSE);
+}
+
 /* =========================================================================
- * DXGI 1.3+ Present1 (WDDM 1.3 / 2.0 / 2.1 swapchains & IDXGISwapChain1::Present1)
+ * DXGI 1.3+ Present1 (WDDM 1.3 / 2.0 / 2.1 / 2.2 / 2.3 swapchains)
+ * Note: DXGI forwards DirtyRects to dxgkrnl via pArgs->pDXGIContext; we also
+ * flag bOptimizeForComposition when dirty rects are supplied.
  * ========================================================================= */
 HRESULT APIENTRY a740_dxgi_present1(DXGI_DDI_ARG_PRESENT1 *pArgs) {
     if (!pArgs || !pArgs->hDevice) {
@@ -291,7 +304,7 @@ HRESULT APIENTRY a740_dxgi_present1(DXGI_DDI_ARG_PRESENT1 *pArgs) {
     p0.pDXGIContext        = pArgs->pDXGIContext;
     p0.Flags               = pArgs->Flags;
     p0.FlipInterval        = pArgs->FlipInterval;
-    return a740_dxgi_present(&p0);
+    return a740_dxgi_present_common(&p0, (pArgs->DirtyRects > 0u && pArgs->pDirtyRects != NULL) ? TRUE : FALSE);
 }
 
 /* =========================================================================
@@ -308,6 +321,8 @@ static DXGI_FORMAT a740_make_view_format(DXGI_FORMAT fmt) {
     }
 }
 
+extern void tritonDxbcComputeHash(const void *pvData, uint32_t cbData, uint8_t pabDigest[16]);
+
 static bool a740_ensure_blit_rig_locked(A740D11Device *device) {
     if (device->base.pBlitVS && device->base.pBlitPS &&
         device->base.pBlitSampler && device->base.pBlitCB)
@@ -320,6 +335,18 @@ static bool a740_ensure_blit_rig_locked(A740D11Device *device) {
     if (SUCCEEDED(hr)) {
         hr = ID3D11Device1_CreatePixelShader(
             device->base.pDev1, g_tritonBlitPS, sizeof(g_tritonBlitPS), NULL, &device->base.pBlitPS);
+    }
+    if (SUCCEEDED(hr) && sizeof(g_tritonBlitPS) > 628u &&
+        g_tritonBlitPS[624] == 0x46 && g_tritonBlitPS[625] == 0x10 && g_tritonBlitPS[626] == 0x10) {
+        /* Synthesize UV-swapped PS (v1.yxxx) for hardware 90/270 degree rotated Blt1 */
+        BYTE ps_rot[sizeof(g_tritonBlitPS)];
+        memcpy(ps_rot, g_tritonBlitPS, sizeof(ps_rot));
+        ps_rot[624] = 0x16; /* swizzle .yxxx instead of .xyxx */
+        tritonDxbcComputeHash(ps_rot + 20, (uint32_t)(sizeof(ps_rot) - 20), ps_rot + 4);
+        if (FAILED(ID3D11Device1_CreatePixelShader(
+                device->base.pDev1, ps_rot, sizeof(ps_rot), NULL, &device->pBlitPSRot))) {
+            device->pBlitPSRot = NULL;
+        }
     }
     if (SUCCEEDED(hr)) {
         D3D11_SAMPLER_DESC sd = {0};
@@ -343,6 +370,7 @@ static bool a740_ensure_blit_rig_locked(A740D11Device *device) {
         A740_ERR("Blt: failed to initialize GPU stretch/convert blit rig hr=0x%08lx", (unsigned long)hr);
         if (device->base.pBlitVS)      { ID3D11VertexShader_Release(device->base.pBlitVS);      device->base.pBlitVS = NULL; }
         if (device->base.pBlitPS)      { ID3D11PixelShader_Release(device->base.pBlitPS);       device->base.pBlitPS = NULL; }
+        if (device->pBlitPSRot)        { ID3D11PixelShader_Release(device->pBlitPSRot);         device->pBlitPSRot = NULL; }
         if (device->base.pBlitSampler) { ID3D11SamplerState_Release(device->base.pBlitSampler); device->base.pBlitSampler = NULL; }
         if (device->base.pBlitCB)      { ID3D11Buffer_Release(device->base.pBlitCB);            device->base.pBlitCB = NULL; }
         device->base.blitInitFailed = TRUE;
@@ -440,12 +468,38 @@ static HRESULT a740_dxgi_blt_stretch(
     ID3D11DeviceContext1_PSGetSamplers(ctx, 0, 1, &old_smp0);
     ID3D11DeviceContext1_PSGetConstantBuffers1(ctx, 0, 1, &old_cb0, &old_cb0_first, &old_cb0_num);
 
-    float st[4] = {
-        (float)(pArgs->SrcRight  - pArgs->SrcLeft) / (float)src_w,
-        (float)(pArgs->SrcBottom - pArgs->SrcTop)  / (float)src_h,
-        (float)pArgs->SrcLeft / (float)src_w,
-        (float)pArgs->SrcTop  / (float)src_h,
-    };
+    float u0 = (float)pArgs->SrcLeft   / (float)src_w;
+    float v0 = (float)pArgs->SrcTop    / (float)src_h;
+    float u1 = (float)pArgs->SrcRight  / (float)src_w;
+    float v1 = (float)pArgs->SrcBottom / (float)src_h;
+    float du = u1 - u0;
+    float dv = v1 - v0;
+    float st[4];
+    ID3D11PixelShader *use_ps = device->base.pBlitPS;
+    switch (pArgs->Rotate) {
+        case DXGI_DDI_MODE_ROTATION_ROTATE90:
+            if (device->pBlitPSRot) {
+                use_ps = device->pBlitPSRot;
+                st[0] = du; st[1] = -dv; st[2] = u0; st[3] = v1;
+            } else {
+                st[0] = du; st[1] = dv; st[2] = u0; st[3] = v0;
+            }
+            break;
+        case DXGI_DDI_MODE_ROTATION_ROTATE180:
+            st[0] = -du; st[1] = -dv; st[2] = u1; st[3] = v1;
+            break;
+        case DXGI_DDI_MODE_ROTATION_ROTATE270:
+            if (device->pBlitPSRot) {
+                use_ps = device->pBlitPSRot;
+                st[0] = -du; st[1] = dv; st[2] = u1; st[3] = v0;
+            } else {
+                st[0] = du; st[1] = dv; st[2] = u0; st[3] = v0;
+            }
+            break;
+        default:
+            st[0] = du; st[1] = dv; st[2] = u0; st[3] = v0;
+            break;
+    }
     ID3D11DeviceContext1_UpdateSubresource(ctx, (ID3D11Resource *)device->base.pBlitCB, 0, NULL, st, 0, 0);
 
     D3D11_VIEWPORT vp = {
@@ -465,7 +519,7 @@ static HRESULT a740_dxgi_blt_stretch(
     ID3D11DeviceContext1_IASetInputLayout(ctx, NULL);
     ID3D11DeviceContext1_IASetPrimitiveTopology(ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext1_VSSetShader(ctx, device->base.pBlitVS, NULL, 0);
-    ID3D11DeviceContext1_PSSetShader(ctx, device->base.pBlitPS, NULL, 0);
+    ID3D11DeviceContext1_PSSetShader(ctx, use_ps, NULL, 0);
     ID3D11DeviceContext1_GSSetShader(ctx, NULL, NULL, 0);
     ID3D11DeviceContext1_HSSetShader(ctx, NULL, NULL, 0);
     ID3D11DeviceContext1_DSSetShader(ctx, NULL, NULL, 0);
@@ -553,7 +607,10 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
         UINT dst_w = (pArgs->DstRight  > pArgs->DstLeft) ? (pArgs->DstRight  - pArgs->DstLeft) : 0u;
         UINT dst_h = (pArgs->DstBottom > pArgs->DstTop)  ? (pArgs->DstBottom - pArgs->DstTop)  : 0u;
 
-        bool need_shader = (pArgs->Flags.Stretch || pArgs->Flags.Convert ||
+        bool need_rotate = (pArgs->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE90 ||
+                            pArgs->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE180 ||
+                            pArgs->Rotate == DXGI_DDI_MODE_ROTATION_ROTATE270);
+        bool need_shader = (pArgs->Flags.Stretch || pArgs->Flags.Convert || need_rotate ||
                             src_w != dst_w || src_h != dst_h ||
                             src->base.Format != dst->base.Format);
 
@@ -587,8 +644,18 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
         LeaveCriticalSection(&device->base.presentLock);
 
     HRESULT hr = S_OK;
-    if (pArgs->Flags.Present || dst->base.IsShared)
+    if (pArgs->Flags.Present) {
+        /* Explicit Blt-Present: wait for GPU completion before returning to KMD/GDI scanout. */
         hr = a740_sync_gpu_done(device);
+    } else if (dst->base.IsShared) {
+        /* Non-Present shared Blt: submit into KMD RING[2] FIFO (stamps Bo->LastFence)
+         * without stalling the producer CPU thread. */
+        if (device->base.pDev1 &&
+            FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
+            device->base.pCtx1) {
+            ID3D11DeviceContext1_Flush(device->base.pCtx1);
+        }
+    }
 
     InterlockedDecrement(&device->base.presentInFlight);
     return hr;
@@ -701,6 +768,7 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
     device->base.lastFlipChainLength = pArgs->Resources;
 
+    AcquireSRWLockExclusive(&device->base.viewListLock);
     A740D11Resource first = *(A740D11Resource *)(uintptr_t)pArgs->pResources[0];
     for (UINT i = 0; i + 1u < pArgs->Resources; i++) {
         A740D11Resource *curr = (A740D11Resource *)(uintptr_t)pArgs->pResources[i];
@@ -717,6 +785,7 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     *last = first;
     last->base.hRTResource = rt;
     last->base.pViewList   = views;
+    ReleaseSRWLockExclusive(&device->base.viewListLock);
 
     for (UINT i = 0; i < pArgs->Resources; i++) {
         A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pResources[i];
@@ -748,11 +817,13 @@ HRESULT APIENTRY a740_dxgi_resolve_shared_resource(DXGI_DDI_ARG_RESOLVESHAREDRES
             tritonSetError(&device->base, D3DDDIERR_DEVICEREMOVED);
             return D3DDDIERR_DEVICEREMOVED;
         }
+        /* Non-blocking flush into KMD RING[2] FIFO stamps Bo->LastFence without
+         * stalling the producer CPU thread on ResolveSharedResource! */
         if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)) &&
             device->base.pCtx1) {
             ID3D11DeviceContext1_Flush(device->base.pCtx1);
         }
-        return a740_sync_gpu_done(device);
+        return S_OK;
     }
     return S_OK;
 }

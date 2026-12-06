@@ -88,8 +88,14 @@ typedef struct TRITON_DEVICE {
     /* Monotonic per-device shader-instance counter. Each shader gets a
      * unique cookie at create; the input-layout cache keys on it so a
      * freed VS bytecode pointer reused at the same heap address cannot
-     * alias a layout built against the old VS's input signature. */
-    UINT64                          nextShaderCookie;
+     * alias a layout built against the old VS's input signature.
+     * Atomic via InterlockedIncrement64 for DriverConcurrentCreates. */
+    volatile LONG64                 nextShaderCookie;
+
+    /* Protects per-resource intrusive view lists (r->pViewList) when
+     * D3D11DDICAPS_FREETHREADED allows concurrent view create/destroy.
+     * Zero-initialized (SRWLOCK_INIT). */
+    SRWLOCK                         viewListLock;
 
     /* Runtime callback handle + table. The DDI is mostly VOID-returning;
      * to signal asynchronous failures we route through pfnSetErrorCb. */
@@ -354,17 +360,23 @@ typedef struct TRITON_SAMPLER {
     ID3D11SamplerState   *pState;
 } TRITON_SAMPLER, *PTRITON_SAMPLER;
 
+#define TRITON_LAYOUT_CACHE_SIZE 8u
+
+typedef struct TRITON_LAYOUT_CACHE_ENTRY {
+    ID3D11InputLayout              *pLayout;
+    /* Reconciled VS: a private copy of the bound VS whose input-signature
+     * component types are retyped from this layout's vertex formats.
+     * Bound in place of the app's VS. NULL when no retyping is needed. */
+    ID3D11VertexShader             *pReconVS;
+    UINT64                          vsCookie;
+} TRITON_LAYOUT_CACHE_ENTRY;
+
 typedef struct TRITON_ELEMENTLAYOUT {
     UINT                            NumElements;
     D3D10DDIARG_INPUT_ELEMENT_DESC *pElements;  /* heap copy (driver-owned) */
-    ID3D11InputLayout              *pLayout;    /* NULL until first VS is known */
-    UINT64                          LayoutVsCookie; /* cookie of the VS pLayout was built against; 0 = none */
-    /* Reconciled VS: a private copy of the bound VS whose input-signature
-     * component types are retyped from this layout's vertex formats, so
-     * D3DMetal's shader-side fetch reads integer inputs correctly. Bound in
-     * place of the app's VS. NULL when no retyping is needed; keyed by
-     * LayoutVsCookie alongside pLayout. */
-    ID3D11VertexShader             *pReconVS;
+    /* 8-entry MRU-ordered cache keyed by VS cookie (index 0 = most recent). */
+    UINT                            cacheCount;
+    TRITON_LAYOUT_CACHE_ENTRY       cache[TRITON_LAYOUT_CACHE_SIZE];
 } TRITON_ELEMENTLAYOUT, *PTRITON_ELEMENTLAYOUT;
 
 typedef enum TRITON_SHADER_KIND {
@@ -397,9 +409,9 @@ typedef struct TRITON_SHADER {
 } TRITON_SHADER, *PTRITON_SHADER;
 
 /* View-list plumbing + rotation support (tritonView.c). */
-void tritonResourceLinkView(PTRITON_RESOURCE r, TRITON_VIEWLINK *l,
-                            TRITON_VIEW_KIND kind);
-void tritonViewUnlink(TRITON_VIEWLINK *l);
+void tritonResourceLinkView(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
+                            TRITON_VIEWLINK *l, TRITON_VIEW_KIND kind);
+void tritonViewUnlink(PTRITON_DEVICE pD, TRITON_VIEWLINK *l);
 HRESULT tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r);
 
 #ifdef TRITON_BUILD_COMMON_TRANSLATION_LAYER

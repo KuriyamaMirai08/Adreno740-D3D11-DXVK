@@ -303,7 +303,7 @@ static int a740_find_mem_type(A740D11Device *device, VkMemoryPropertyFlags flags
     return -1;
 }
 
-static VkImageUsageFlags a740_shared_image_usage(DXGI_FORMAT fmt) {
+static VkImageUsageFlags a740_shared_image_usage(DXGI_FORMAT fmt, UINT bind_flags) {
     if (a740_d11_is_planar_yuv((uint32_t)fmt)) {
         return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -320,11 +320,15 @@ static VkImageUsageFlags a740_shared_image_usage(DXGI_FORMAT fmt) {
                VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                VK_IMAGE_USAGE_SAMPLED_BIT;
     }
-    return VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-           VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-           VK_IMAGE_USAGE_SAMPLED_BIT |
-           VK_IMAGE_USAGE_STORAGE_BIT |
-           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                              VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    /* Only set VK_IMAGE_USAGE_STORAGE_BIT when UAV is explicitly requested,
+     * otherwise Turnip disables UBWC 4.0 on MUTABLE_FORMAT optimal shared images! */
+    if (bind_flags & D3D11_BIND_UNORDERED_ACCESS)
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    return usage;
 }
 
 static VkFormat a740_resolve_vk_format(A740D11Device *device, DXGI_FORMAT format) {
@@ -389,7 +393,7 @@ static HRESULT a740_create_or_import_vk_image(
         .arrayLayers           = desc->ArraySize ? desc->ArraySize : 1u,
         .samples               = samples,
         .tiling                = tiling,
-        .usage                 = a740_shared_image_usage(desc->Format),
+        .usage                 = a740_shared_image_usage(desc->Format, desc->BindFlags),
         .sharingMode           = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices   = NULL,
@@ -502,15 +506,23 @@ static void a740_upload_initial_subresources(
         ID3D11DeviceContext1_Flush(device->base.pCtx1);
 }
 
-static bool a740_is_shared_ddi_misc(UINT misc_flags) {
-    UINT mask = D3D10_DDI_RESOURCE_MISC_SHARED;
+static uint32_t a740_ddi_shared_misc_flags(UINT ddi_misc) {
+    uint32_t out = 0u;
+    if (ddi_misc & D3D10_DDI_RESOURCE_MISC_SHARED)
+        out |= A740_D3D11_MISC_SHARED;
 #ifdef D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
-    mask |= D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    if (ddi_misc & D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+        out |= A740_D3D11_MISC_SHARED_KEYEDMUTEX;
 #endif
 #ifdef D3D11_1DDI_RESOURCE_MISC_SHARED_NTHANDLE
-    mask |= D3D11_1DDI_RESOURCE_MISC_SHARED_NTHANDLE;
+    if (ddi_misc & D3D11_1DDI_RESOURCE_MISC_SHARED_NTHANDLE)
+        out |= A740_D3D11_MISC_SHARED_NTHANDLE;
 #endif
-    return (misc_flags & mask) != 0u;
+    return out;
+}
+
+static bool a740_is_shared_ddi_misc(UINT misc_flags) {
+    return a740_ddi_shared_misc_flags(misc_flags) != 0u;
 }
 
 VOID APIENTRY a740_create_resource(
@@ -568,10 +580,11 @@ VOID APIENTRY a740_create_resource(
     /* Zero-copy WDDM KMD shared / primary / presentable 2D textures */
     if (pArgs->ResourceDimension == D3D10DDIRESOURCE_TEXTURE2D &&
         (is_primary || bind_present || is_shared)) {
-        bool use_linear = a740_d11_should_use_linear_shared(
+        uint32_t shared_misc = a740_ddi_shared_misc_flags(pArgs->MiscFlags);
+        bool use_linear = a740_d11_should_use_linear_shared_ex(
             resource->base.MipLevels, resource->base.ArraySize,
             resource->base.SampleDesc.Count, (uint32_t)resource->base.Format,
-            is_primary || bind_present);
+            is_primary || bind_present, shared_misc);
 
         D3D11_TEXTURE2D_DESC1 desc = {
             .Width          = resource->base.Width,
@@ -583,7 +596,7 @@ VOID APIENTRY a740_create_resource(
             .Usage          = usage,
             .BindFlags      = bind,
             .CPUAccessFlags = cpu_access,
-            .MiscFlags      = a740_d11_normalize_dxvk_misc_flags(misc),
+            .MiscFlags      = a740_d11_normalize_dxvk_misc_flags(misc | shared_misc),
             .TextureLayout  = D3D11_TEXTURE_LAYOUT_UNDEFINED,
         };
 
@@ -645,6 +658,8 @@ VOID APIENTRY a740_create_resource(
 
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
+        if (!use_linear && (bind & D3D11_BIND_UNORDERED_ACCESS))
+            ta.reserved[4] |= A740_D11_ALLOC_OPT_STORAGE_BIT;
 
         D3DDDI_ALLOCATIONINFO2 ai = {0};
         ai.pPrivateDriverData    = &ta;
@@ -884,6 +899,8 @@ VOID APIENTRY a740_open_resource(
     UINT dxvk_bind = D3D11_BIND_SHADER_RESOURCE;
     if (!a740_d11_is_planar_yuv((uint32_t)fmt) && !a740_d11_is_block_compressed((uint32_t)fmt))
         dxvk_bind |= D3D11_BIND_RENDER_TARGET;
+    if (is_opt && a740_d11_alloc_has_storage(a))
+        dxvk_bind |= D3D11_BIND_UNORDERED_ACCESS;
 
     D3D11_TEXTURE2D_DESC1 desc = {
         .Width          = resource->base.Width,
@@ -962,6 +979,59 @@ VOID APIENTRY a740_open_resource(
     resource->base.pResource = (ID3D11Resource *)tex;
 }
 
+void a740_reap_retired_vk(A740D11Device *device, BOOL force_drain) {
+    if (!device || !device->retire_lock_init)
+        return;
+
+    UINT64 completed = ~0ULL;
+    if (!force_drain) {
+        if (!device->base.pPresentFence)
+            return;
+        completed = ID3D11Fence_GetCompletedValue(device->base.pPresentFence);
+    }
+
+    A740D11RetiredVk *ready_head = NULL;
+    A740D11RetiredVk *ready_tail = NULL;
+
+    EnterCriticalSection(&device->retire_lock);
+    A740D11RetiredVk *prev = NULL;
+    A740D11RetiredVk *cur  = device->retired_head;
+    while (cur) {
+        A740D11RetiredVk *next = cur->next;
+        if (force_drain || cur->fence_value <= completed) {
+            if (prev)
+                prev->next = next;
+            else
+                device->retired_head = next;
+            if (cur == device->retired_tail)
+                device->retired_tail = prev;
+            if (device->retired_count > 0u)
+                device->retired_count--;
+
+            cur->next = NULL;
+            if (ready_tail)
+                ready_tail->next = cur;
+            else
+                ready_head = cur;
+            ready_tail = cur;
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+    LeaveCriticalSection(&device->retire_lock);
+
+    while (ready_head) {
+        A740D11RetiredVk *next = ready_head->next;
+        if (ready_head->vk_image != VK_NULL_HANDLE && device->vk_DestroyImage)
+            device->vk_DestroyImage(device->vk_dev, ready_head->vk_image, NULL);
+        if (ready_head->vk_memory != VK_NULL_HANDLE && device->vk_FreeMemory)
+            device->vk_FreeMemory(device->vk_dev, ready_head->vk_memory, NULL);
+        free(ready_head);
+        ready_head = next;
+    }
+}
+
 VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource) {
     A740D11Device *device     = (A740D11Device *)hDevice.pDrvPrivate;
     A740D11Resource *resource = (A740D11Resource *)hResource.pDrvPrivate;
@@ -975,11 +1045,56 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
         resource->base.pResource = NULL;
     }
     if (has_external_vk) {
-        /* External VkImage/VkDeviceMemory are NOT owned by DXVK; wait until all
-         * queued CS/GPU commands referencing them have completed before freeing
-         * the image and GEM BO, preventing use-after-free corruption during window
-         * dragging and dynamic surface resize/recreation. Skip if device is lost. */
-        if (device->base.pDev1 && SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+        /* External VkImage/VkDeviceMemory are NOT owned by DXVK; retire them
+         * asynchronously behind a timeline fence signal on device->base.pPresentFence
+         * so window dragging, resizing, Task View, and Electron UI suffer ZERO
+         * synchronous GPU-idle CPU stalls. */
+        bool deferred = false;
+        if (device->retire_lock_init && device->base.presentLockInit &&
+            device->base.presentFenceReady && !device->base.presentFenceDisabled &&
+            device->base.pPresentFence && device->base.pCtx4 && device->base.pDev1 &&
+            SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            a740_reap_retired_vk(device, FALSE);
+
+            A740D11RetiredVk *item = (A740D11RetiredVk *)malloc(sizeof(*item));
+            if (item) {
+                EnterCriticalSection(&device->base.presentLock);
+                UINT64 sig_val = ++device->base.presentFenceValue;
+                HRESULT hr_sig = ID3D11DeviceContext4_Signal(
+                    device->base.pCtx4, device->base.pPresentFence, sig_val);
+                LeaveCriticalSection(&device->base.presentLock);
+
+                if (SUCCEEDED(hr_sig)) {
+                    item->next        = NULL;
+                    item->vk_image    = resource->vk_image;
+                    item->vk_memory   = resource->vk_memory;
+                    item->fence_value = sig_val;
+                    resource->vk_image  = VK_NULL_HANDLE;
+                    resource->vk_memory = VK_NULL_HANDLE;
+
+                    EnterCriticalSection(&device->retire_lock);
+                    if (device->retired_tail)
+                        device->retired_tail->next = item;
+                    else
+                        device->retired_head = item;
+                    device->retired_tail = item;
+                    UINT pending = ++device->retired_count;
+                    LeaveCriticalSection(&device->retire_lock);
+
+                    /* Bounded VRAM backpressure if an app destroys >128 shared textures
+                     * without presenting or flushing: kick the submission queue and reap. */
+                    if (pending >= 128u) {
+                        (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
+                        a740_reap_retired_vk(device, FALSE);
+                    }
+                    deferred = true;
+                } else {
+                    free(item);
+                }
+            }
+        }
+        if (!deferred && device->base.pDev1 &&
+            SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
             (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
             (void)a740_sync_gpu_done(device);
         }

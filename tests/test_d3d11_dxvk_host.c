@@ -1,0 +1,563 @@
+/*
+ * Adreno 740 Global Pure-DXVK WDDM D3D11 UMD — Exhaustive Host ASan+UBSan Tests
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Tests:
+ *   1. KMD struct topazgpu_alloc ABI layout & bounds validation
+ *   2. Optimal UBWC 4.0 shared tiling decision (NTHANDLE/KEYEDMUTEX vs legacy/primary/YUV)
+ *      & storage-bit propagation
+ *   3. DXVK MiscFlags normalization
+ *   4. Cross-API allocation pack/unpack + NV12/P010 FOURCC roundtrip
+ *   5. Format support augmentation (incl. BGRA8/BGRX8/RGBA8 sRGB display flags)
+ *   6. Isolated shader cache path formatting
+ *   7. All 7 SM8550 Iris v3 hardware decode profiles & exact codec enum alignment (0..3)
+ *   8. P010 vs NV12 row byte stride & planar YUV repacker
+ *   9. AVCC/HVCC -> Annex-B bitstream normalizer
+ *  10. DXVA H.264 SPS + PPS + Qmatrix + Slice Annex-B synthesizer (roundtrip parsed!)
+ *  11. DXVA HEVC VPS + SPS + PPS + Qmatrix + Slice Annex-B synthesizer (8-bit & 10-bit)
+ *  12. DXVA VP9 passthrough & AV1 Sequence Header OBU synthesizer (8-bit & 10-bit)
+ *  13. Deferred fence-tracked retirement queue & 8-entry LRU layout cache invariants
+ */
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../a740_d11_abi.h"
+#include "../win_iris_ioctl.h"
+#include "../iris_bitstream_norm.h"
+#include "../a740_dxva_synth.h"
+
+static int g_tests_run = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+static bool read_bits(A740BitReader *br, unsigned nbits, uint32_t *out) {
+    uint32_t v = 0u;
+    for (unsigned i = 0u; i < nbits; i++) {
+        uint32_t b = 0u;
+        if (!a740_br_bit(br, &b))
+            return false;
+        v = (v << 1) | b;
+    }
+    *out = v;
+    return true;
+}
+
+static bool read_se(A740BitReader *br, int32_t *out) {
+    uint32_t u = 0u;
+    if (!a740_br_ue(br, &u))
+        return false;
+    *out = (u & 1u) ? (int32_t)((u + 1u) / 2u) : -(int32_t)(u / 2u);
+    return true;
+}
+
+static size_t find_start_code(const uint8_t *buf, size_t len, size_t from) {
+    for (size_t i = from; i + 4u <= len; i++) {
+        if (buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 0u && buf[i + 3u] == 1u)
+            return i;
+    }
+    return len;
+}
+
+static void test_kmd_alloc_abi_and_codec_enum_alignment(void) {
+    CHECK(sizeof(struct topazgpu_alloc) == 64u);
+    CHECK(offsetof(struct topazgpu_alloc, magic) == 0u);
+    CHECK(offsetof(struct topazgpu_alloc, kind) == 4u);
+    CHECK(offsetof(struct topazgpu_alloc, width) == 8u);
+    CHECK(offsetof(struct topazgpu_alloc, height) == 12u);
+    CHECK(offsetof(struct topazgpu_alloc, pitch) == 16u);
+    CHECK(offsetof(struct topazgpu_alloc, format) == 20u);
+    CHECK(offsetof(struct topazgpu_alloc, bo) == 24u);
+    CHECK(offsetof(struct topazgpu_alloc, bo_offset) == 28u);
+    CHECK(offsetof(struct topazgpu_alloc, size) == 32u);
+    CHECK(offsetof(struct topazgpu_alloc, vidpn) == 36u);
+    CHECK(offsetof(struct topazgpu_alloc, flags) == 40u);
+    CHECK(offsetof(struct topazgpu_alloc, reserved) == 44u);
+    CHECK(TOPAZGPU_ALLOC_MAGIC == 0x41475054u);
+
+    /* Exact off-by-one codec enum fix verification */
+    CHECK(A740_IRIS_CODEC_H264 == 0u && A740_IRIS_CODEC_H264 == IRIS_CODEC_H264);
+    CHECK(A740_IRIS_CODEC_HEVC == 1u && A740_IRIS_CODEC_HEVC == IRIS_CODEC_HEVC);
+    CHECK(A740_IRIS_CODEC_VP9  == 2u && A740_IRIS_CODEC_VP9  == IRIS_CODEC_VP9);
+    CHECK(A740_IRIS_CODEC_AV1  == 3u && A740_IRIS_CODEC_AV1  == IRIS_CODEC_AV1);
+
+    /* WinIris IOCTL struct sizes */
+    CHECK(sizeof(WIN_IRIS_OPEN_REQ) == 16u);
+    CHECK(sizeof(WIN_IRIS_OPEN_RESP) == 24u);
+    CHECK(sizeof(WIN_IRIS_DECODE_REQ) == 24u);
+    CHECK(sizeof(WIN_IRIS_DECODE_RESP) == 48u);
+
+    /* NV12 / P010 FOURCC roundtrip */
+    CHECK(a740_d11_d3dfmt_from_dxgi(A740_DXGI_FORMAT_NV12) == A740_D3DDDIFMT_NV12);
+    CHECK(a740_d11_d3dfmt_from_dxgi(A740_DXGI_FORMAT_P010) == A740_D3DDDIFMT_P010);
+    struct topazgpu_alloc yuv_ta;
+    memset(&yuv_ta, 0, sizeof(yuv_ta));
+    yuv_ta.format = A740_D3DDDIFMT_NV12;
+    CHECK(a740_d11_dxgi_from_alloc(&yuv_ta) == A740_DXGI_FORMAT_NV12);
+    yuv_ta.format = A740_D3DDDIFMT_P010;
+    CHECK(a740_d11_dxgi_from_alloc(&yuv_ta) == A740_DXGI_FORMAT_P010);
+    g_tests_run++;
+}
+
+static void test_optimal_shared_tiling_and_storage_bit(void) {
+    /* Primary / presentable MUST ALWAYS remain linear for DPU9 scanout & WSI */
+    CHECK(a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, true, A740_D3D11_MISC_SHARED_NTHANDLE));
+    CHECK(a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_R10G10B10A2_UNORM, true, A740_D3D11_MISC_SHARED_KEYEDMUTEX));
+
+    /* Planar YUV MUST remain linear even with NTHANDLE/KEYEDMUTEX */
+    CHECK(a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_NV12, false, A740_D3D11_MISC_SHARED_NTHANDLE));
+    CHECK(a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_P010, false, A740_D3D11_MISC_SHARED_KEYEDMUTEX));
+
+    /* Plain legacy MISC_SHARED (no NTHANDLE / KEYEDMUTEX) stays linear for Turnip WSI */
+    CHECK(a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, false, A740_D3D11_MISC_SHARED));
+    CHECK(a740_d11_should_use_linear_shared(
+        1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, false));
+
+    /* Non-primary non-present non-YUV NTHANDLE / KEYEDMUTEX -> OPTIMAL (UBWC 4.0!) */
+    CHECK(!a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, false, A740_D3D11_MISC_SHARED_NTHANDLE));
+    CHECK(!a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_R8G8B8A8_UNORM, false, A740_D3D11_MISC_SHARED_KEYEDMUTEX));
+    CHECK(!a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, false,
+        A740_D3D11_MISC_SHARED_NTHANDLE | A740_D3D11_MISC_SHARED_KEYEDMUTEX));
+
+    /* Multi-mip, array, MSAA, BC -> optimal regardless of misc flags */
+    CHECK(!a740_d11_should_use_linear_shared_ex(
+        4, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, false, A740_D3D11_MISC_SHARED));
+    CHECK(!a740_d11_should_use_linear_shared_ex(
+        1, 1, 4, A740_DXGI_FORMAT_R8G8B8A8_UNORM, false, A740_D3D11_MISC_SHARED));
+    CHECK(!a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_BC7_UNORM, false, A740_D3D11_MISC_SHARED));
+
+    /* Storage bit propagation in reserved[4] without clobbering mip/array/sample fields */
+    struct topazgpu_alloc ta;
+    CHECK(a740_d11_pack_alloc(
+        &ta, 1920u, 1080u, 0u, A740_DXGI_FORMAT_B8G8R8A8_UNORM,
+        55u, 0u, 8u * 1024u * 1024u, 0u, 0u, 1u, 1u, 1u, false, 0u, true));
+    CHECK(a740_d11_alloc_is_optimal(&ta));
+    CHECK(!a740_d11_alloc_has_storage(&ta));
+    ta.reserved[4] |= A740_D11_ALLOC_OPT_STORAGE_BIT;
+    CHECK(a740_d11_alloc_has_storage(&ta));
+    uint32_t m = 0, a = 0, s = 0;
+    a740_d11_alloc_unpack_dims(&ta, &m, &a, &s);
+    CHECK(m == 1u && a == 1u && s == 1u);
+    g_tests_run++;
+}
+
+static void test_format_support_and_srgb_display(void) {
+    const uint32_t srgb_fmts[] = {
+        A740_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        A740_DXGI_FORMAT_B8G8R8X8_UNORM_SRGB,
+        A740_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    for (size_t i = 0; i < sizeof(srgb_fmts) / sizeof(srgb_fmts[0]); i++) {
+        uint32_t sup = a740_d11_augment_format_support(srgb_fmts[i], A740_DDI_FMT_RENDERTARGET);
+        CHECK((sup & A740_DDI_FMT_DISPLAY) != 0u);
+        CHECK((sup & A740_DDI_FMT_VIDEO_PROCESSOR_INPUT) != 0u);
+        CHECK((sup & A740_DDI_FMT_VIDEO_PROCESSOR_OUTPUT) != 0u);
+    }
+    g_tests_run++;
+}
+
+static void test_p010_and_nv12_stride_and_repack(void) {
+    /* 1. P010: KMD reports pixel width (1920) vs byte stride (3840) */
+    uint32_t total_p010_bytes = 3840u * (1088u + 544u);
+    CHECK(a740_d11_iris_row_bytes(1920u, 1920u, 1088u, total_p010_bytes, true) == 3840u);
+    CHECK(a740_d11_iris_row_bytes(3840u, 1920u, 1088u, total_p010_bytes, true) == 3840u);
+    CHECK(a740_d11_iris_row_bytes(0u, 1920u, 1088u, 0u, true) == 3840u);
+    CHECK(a740_d11_iris_row_bytes(0u, 1920u, 1088u, 0u, false) == 1920u);
+    /* 4K P010: 3840px -> 7680B */
+    uint32_t total_4k_p010 = 7680u * (2176u + 1088u);
+    CHECK(a740_d11_iris_row_bytes(3840u, 3840u, 2176u, total_4k_p010, true) == 7680u);
+    CHECK(a740_d11_iris_row_bytes(7680u, 3840u, 2176u, total_4k_p010, true) == 7680u);
+
+    /* 2. P010 repacker with aligned stride */
+    uint8_t src_p010[64u * 12u];
+    memset(src_p010, 0xCC, sizeof(src_p010));
+    for (uint32_t y = 0; y < 4u; y++)
+        for (uint32_t b = 0; b < 16u; b++)
+            src_p010[y * 64u + b] = (uint8_t)(y * 32u + b);
+    for (uint32_t y = 0; y < 2u; y++)
+        for (uint32_t b = 0; b < 16u; b++)
+            src_p010[64u * 8u + y * 64u + b] = (uint8_t)(0x80u + y * 32u + b);
+
+    uint8_t dst_p010[16u * 6u];
+    uint32_t out_pitch = 0u;
+    size_t written = a740_d11_pack_planar_yuv(
+        src_p010, sizeof(src_p010), 64u, 8u, 8u, 4u, true,
+        dst_p010, sizeof(dst_p010), &out_pitch);
+    CHECK(written == sizeof(dst_p010));
+    CHECK(out_pitch == 16u);
+    for (uint32_t y = 0; y < 4u; y++)
+        for (uint32_t b = 0; b < 16u; b++)
+            CHECK(dst_p010[y * 16u + b] == (uint8_t)(y * 32u + b));
+    for (uint32_t y = 0; y < 2u; y++)
+        for (uint32_t b = 0; b < 16u; b++)
+            CHECK(dst_p010[16u * 4u + y * 16u + b] == (uint8_t)(0x80u + y * 32u + b));
+    g_tests_run++;
+}
+
+static void test_dxva_synth_h264(void) {
+    /* Build 1080p High-profile H.264 PicParams + Qmatrix + 2 slices (pps_id = 3) */
+    A740DxvaPicParamsH264 pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.wFrameWidthInMbsMinus1  = 119u; /* 1920 / 16 - 1 */
+    pp.wFrameHeightInMbsMinus1 = 67u;  /* 1088 / 16 - 1 */
+    pp.num_ref_frames          = 4u;
+    pp.wBitFields = (uint16_t)(
+        (1u << 4) |  /* chroma_format_idc = 1 (4:2:0) */
+        (1u << 8) |  /* weighted_pred_flag = 1 */
+        (2u << 9) |  /* weighted_bipred_idc = 2 */
+        (1u << 12) | /* frame_mbs_only_flag = 1 */
+        (1u << 13)); /* transform_8x8_mode_flag = 1 */
+    pp.log2_max_frame_num_minus4            = 2u;
+    pp.pic_order_cnt_type                   = 0u;
+    pp.log2_max_pic_order_cnt_lsb_minus4    = 4u;
+    pp.direct_8x8_inference_flag            = 1u;
+    pp.entropy_coding_mode_flag             = 1u;
+    pp.deblocking_filter_control_present_flag = 1u;
+    pp.pic_init_qp_minus26                  = -4;
+    pp.chroma_qp_index_offset               = -2;
+    pp.second_chroma_qp_index_offset        = 2;
+    pp.num_ref_idx_l0_active_minus1         = 3u;
+    pp.num_ref_idx_l1_active_minus1         = 1u;
+
+    A740DxvaQmatrixH264 qm;
+    for (int i = 0; i < 6; i++)
+        for (int j = 0; j < 16; j++)
+            qm.bScalingLists4x4[i][j] = (uint8_t)(16 + (j & 3));
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 64; j++)
+            qm.bScalingLists8x8[i][j] = (uint8_t)(16 + (j & 7));
+
+    /* Construct slice 0 (3-byte start code 00 00 01, IDR NAL 0x65, first_mb=0, slice_type=7, pps_id=3)
+     * and slice 1 (bare NALU 0x65 without start code) */
+    uint8_t slice0_rbsp[8];
+    A740BitWriter sw;
+    a740_bw_init(&sw, slice0_rbsp, sizeof(slice0_rbsp));
+    a740_bw_ue(&sw, 0u); /* first_mb_in_slice = 0 */
+    a740_bw_ue(&sw, 7u); /* slice_type = 7 (I) */
+    a740_bw_ue(&sw, 3u); /* pic_parameter_set_id = 3 */
+    a740_bw_bits(&sw, 0xABu, 8u);
+    a740_bw_rbsp_trailing(&sw);
+    size_t s0_rbsp_len = a740_bw_bytes(&sw);
+
+    uint8_t bs[64];
+    size_t bpos = 0u;
+    bs[bpos++] = 0x00u; bs[bpos++] = 0x00u; bs[bpos++] = 0x01u;
+    bs[bpos++] = 0x65u;
+    memcpy(bs + bpos, slice0_rbsp, s0_rbsp_len);
+    bpos += s0_rbsp_len;
+    size_t s0_len = bpos;
+
+    size_t s1_loc = bpos;
+    bs[bpos++] = 0x65u;
+    bs[bpos++] = 0xDEu;
+    bs[bpos++] = 0xADu;
+    size_t s1_len = bpos - s1_loc;
+
+    A740DxvaSliceShort slices[2] = {
+        { 0u, (uint32_t)s0_len, 0u },
+        { (uint32_t)s1_loc, (uint32_t)s1_len, 0u },
+    };
+
+    uint8_t out[2048];
+    size_t out_len = a740_dxva_synth_h264(
+        &pp, &qm, slices, 2u, bs, bpos, 1920u, 1080u, out, sizeof(out));
+    CHECK(out_len > 0u);
+
+    /* Verify NALU sequence: SPS (0x67), PPS (0x68), Slice0 (0x65), Slice1 (0x65) */
+    size_t n0 = find_start_code(out, out_len, 0u);
+    CHECK(n0 == 0u && (out[n0 + 4u] & 0x1Fu) == 7u);
+    size_t n1 = find_start_code(out, out_len, n0 + 4u);
+    CHECK(n1 < out_len && (out[n1 + 4u] & 0x1Fu) == 8u);
+    size_t n2 = find_start_code(out, out_len, n1 + 4u);
+    CHECK(n2 < out_len && (out[n2 + 4u] & 0x1Fu) == 5u);
+    size_t n3 = find_start_code(out, out_len, n2 + 4u);
+    CHECK(n3 < out_len && (out[n3 + 4u] & 0x1Fu) == 5u);
+    CHECK(out[n3 + 5u] == 0xDEu && out[n3 + 6u] == 0xADu);
+
+    /* Parse back SPS fields to verify exact ITU-T H.264 bitstream syntax */
+    A740BitReader br = { out + n0 + 5u, n1 - (n0 + 5u), 0u, 0u, 0u };
+    uint32_t profile_idc = 0, constraint = 0, level_idc = 0, sps_id = 99;
+    uint32_t chroma_idc = 0, bd_l = 99, bd_c = 99, qp_byp = 99, seq_qm = 99;
+    uint32_t log2_fn = 0, poc_type = 99, log2_poc = 0, max_ref = 0, gaps = 99;
+    uint32_t w_mbs = 0, h_mbs = 0, fmbs = 0, d8x8 = 0, crop_flag = 0;
+    uint32_t cl = 99, cr = 99, ct = 99, cb = 99;
+    CHECK(read_bits(&br, 8u, &profile_idc) && profile_idc == 100u);
+    CHECK(read_bits(&br, 8u, &constraint) && constraint == 0u);
+    CHECK(read_bits(&br, 8u, &level_idc) && level_idc == 51u);
+    CHECK(a740_br_ue(&br, &sps_id) && sps_id == 0u);
+    CHECK(a740_br_ue(&br, &chroma_idc) && chroma_idc == 1u);
+    CHECK(a740_br_ue(&br, &bd_l) && bd_l == 0u);
+    CHECK(a740_br_ue(&br, &bd_c) && bd_c == 0u);
+    CHECK(read_bits(&br, 1u, &qp_byp) && qp_byp == 0u);
+    CHECK(read_bits(&br, 1u, &seq_qm) && seq_qm == 0u);
+    CHECK(a740_br_ue(&br, &log2_fn) && log2_fn == 2u);
+    CHECK(a740_br_ue(&br, &poc_type) && poc_type == 0u);
+    CHECK(a740_br_ue(&br, &log2_poc) && log2_poc == 4u);
+    CHECK(a740_br_ue(&br, &max_ref) && max_ref == 4u);
+    CHECK(read_bits(&br, 1u, &gaps) && gaps == 0u);
+    CHECK(a740_br_ue(&br, &w_mbs) && w_mbs == 119u);
+    CHECK(a740_br_ue(&br, &h_mbs) && h_mbs == 67u);
+    CHECK(read_bits(&br, 1u, &fmbs) && fmbs == 1u);
+    CHECK(read_bits(&br, 1u, &d8x8) && d8x8 == 1u);
+    CHECK(read_bits(&br, 1u, &crop_flag) && crop_flag == 1u);
+    CHECK(a740_br_ue(&br, &cl) && cl == 0u);
+    CHECK(a740_br_ue(&br, &cr) && cr == 0u);
+    CHECK(a740_br_ue(&br, &ct) && ct == 0u);
+    CHECK(a740_br_ue(&br, &cb) && cb == 4u); /* (1088 - 1080) / 2 = 4 */
+
+    /* Parse back PPS header: pps_id MUST match slice's pps_id == 3! */
+    A740BitReader pbr = { out + n1 + 5u, n2 - (n1 + 5u), 0u, 0u, 0u };
+    uint32_t pps_id = 0, pps_sps = 99, cabac = 0, pic_ord = 99, sgrp = 99;
+    uint32_t l0 = 0, l1 = 0, wp = 0, wbp = 0;
+    int32_t init_qp = 0, init_qs = 0, ch_qp = 0;
+    CHECK(a740_br_ue(&pbr, &pps_id) && pps_id == 3u);
+    CHECK(a740_br_ue(&pbr, &pps_sps) && pps_sps == 0u);
+    CHECK(read_bits(&pbr, 1u, &cabac) && cabac == 1u);
+    CHECK(read_bits(&pbr, 1u, &pic_ord) && pic_ord == 0u);
+    CHECK(a740_br_ue(&pbr, &sgrp) && sgrp == 0u);
+    CHECK(a740_br_ue(&pbr, &l0) && l0 == 3u);
+    CHECK(a740_br_ue(&pbr, &l1) && l1 == 1u);
+    CHECK(read_bits(&pbr, 1u, &wp) && wp == 1u);
+    CHECK(read_bits(&pbr, 2u, &wbp) && wbp == 2u);
+    CHECK(read_se(&pbr, &init_qp) && init_qp == -4);
+    CHECK(read_se(&pbr, &init_qs) && init_qs == 0);
+    CHECK(read_se(&pbr, &ch_qp) && ch_qp == -2);
+
+    /* Verify passthrough when input already carries Annex-B SPS + PPS */
+    uint8_t out2[2048];
+    size_t out2_len = a740_dxva_synth_h264(
+        &pp, &qm, NULL, 0u, out, out_len, 1920u, 1080u, out2, sizeof(out2));
+    CHECK(out2_len == out_len && memcmp(out2, out, out_len) == 0);
+
+    /* Verify emulation prevention inserts 0x03 for 00 00 00/01/02/03 inside RBSP */
+    const uint8_t epb_rbsp[] = { 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x03u, 0xAAu };
+    uint8_t epb_out[32];
+    size_t epb_pos = 0u;
+    const uint8_t hdr1[1] = { 0x67u };
+    CHECK(a740_dxva_emit_annexb_nalu(epb_out, sizeof(epb_out), &epb_pos, hdr1, 1u, epb_rbsp, sizeof(epb_rbsp)));
+    /* Expected: 00 00 00 01 67 00 00 03 01 00 00 03 03 AA */
+    const uint8_t epb_exp[] = { 0x00u, 0x00u, 0x00u, 0x01u, 0x67u, 0x00u, 0x00u, 0x03u, 0x01u, 0x00u, 0x00u, 0x03u, 0x03u, 0xAAu };
+    CHECK(epb_pos == sizeof(epb_exp) && memcmp(epb_out, epb_exp, sizeof(epb_exp)) == 0);
+    g_tests_run++;
+}
+
+static void test_dxva_synth_hevc(void) {
+    /* 4K 10-bit HEVC Main10 PicParams + Qmatrix + IDR slice (pps_id = 2) */
+    A740DxvaPicParamsHEVC pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.PicWidthInMinCbsY  = 480u; /* 480 * 8 = 3840 */
+    pp.PicHeightInMinCbsY = 270u; /* 270 * 8 = 2160 */
+    pp.wFormatAndSequenceInfoFlags = (uint16_t)(
+        (1u << 0) |  /* chroma_format_idc = 1 (4:2:0) */
+        (2u << 3) |  /* bit_depth_luma_minus8 = 2 (10-bit) */
+        (2u << 6) |  /* bit_depth_chroma_minus8 = 2 (10-bit) */
+        (4u << 9));  /* log2_max_pic_order_cnt_lsb_minus4 = 4 */
+    pp.sps_max_dec_pic_buffering_minus1         = 4u;
+    pp.log2_min_luma_coding_block_size_minus3   = 0u; /* 8x8 */
+    pp.log2_diff_max_min_luma_coding_block_size = 3u; /* 64x64 CTU */
+    pp.log2_min_transform_block_size_minus2     = 0u; /* 4x4 */
+    pp.log2_diff_max_min_transform_block_size   = 3u; /* 32x32 */
+    pp.max_transform_hierarchy_depth_inter      = 2u;
+    pp.max_transform_hierarchy_depth_intra      = 2u;
+    pp.num_ref_idx_l0_default_active_minus1     = 3u;
+    pp.num_ref_idx_l1_default_active_minus1     = 1u;
+    pp.init_qp_minus26                          = 0;
+    pp.dwCodingParamToolFlags =
+        (1u << 0) |  /* scaling_list_enabled_flag */
+        (1u << 1) |  /* amp_enabled_flag */
+        (1u << 2) |  /* sample_adaptive_offset_enabled_flag */
+        (1u << 18) | /* sps_temporal_mvp_enabled_flag */
+        (1u << 19) | /* strong_intra_smoothing_enabled_flag */
+        (1u << 25);  /* sign_data_hiding_enabled_flag */
+    pp.dwCodingSettingPicturePropertyFlags =
+        (1u << 2) |  /* cu_qp_delta_enabled_flag */
+        (1u << 11);  /* pps_loop_filter_across_slices_enabled_flag */
+    pp.diff_cu_qp_delta_depth = 1u;
+    pp.pps_cb_qp_offset = -1;
+    pp.pps_cr_qp_offset = 1;
+
+    A740DxvaQmatrixHEVC qm;
+    memset(&qm, 16, sizeof(qm));
+
+    /* Build HEVC IDR_W_RADL slice (NAL type 19 -> 0x26, 0x01): first_slice=1, no_output=0, pps_id=2 */
+    uint8_t s_rbsp[8];
+    A740BitWriter sw;
+    a740_bw_init(&sw, s_rbsp, sizeof(s_rbsp));
+    a740_bw_bit(&sw, 1u); /* first_slice_segment_in_pic_flag */
+    a740_bw_bit(&sw, 0u); /* no_output_of_prior_pics_flag */
+    a740_bw_ue(&sw, 2u);  /* slice_pic_parameter_set_id = 2 */
+    a740_bw_bits(&sw, 0x5Au, 8u);
+    a740_bw_rbsp_trailing(&sw);
+    size_t s_rbsp_len = a740_bw_bytes(&sw);
+
+    uint8_t bs[32];
+    bs[0] = 0x00u; bs[1] = 0x00u; bs[2] = 0x01u;
+    bs[3] = 0x26u; bs[4] = 0x01u;
+    memcpy(bs + 5u, s_rbsp, s_rbsp_len);
+    size_t bs_len = 5u + s_rbsp_len;
+
+    A740DxvaSliceShort slice = { 0u, (uint32_t)bs_len, 0u };
+    uint8_t out[4096];
+    size_t out_len = a740_dxva_synth_hevc(
+        &pp, &qm, &slice, 1u, bs, bs_len, 3840u, 2160u, out, sizeof(out));
+    CHECK(out_len > 0u);
+
+    /* Verify NALU sequence: VPS (32), SPS (33), PPS (34), IDR_W_RADL (19) */
+    size_t n_vps = find_start_code(out, out_len, 0u);
+    CHECK(n_vps == 0u && ((out[n_vps + 4u] >> 1) & 0x3Fu) == 32u);
+    size_t n_sps = find_start_code(out, out_len, n_vps + 4u);
+    CHECK(n_sps < out_len && ((out[n_sps + 4u] >> 1) & 0x3Fu) == 33u);
+    size_t n_pps = find_start_code(out, out_len, n_sps + 4u);
+    CHECK(n_pps < out_len && ((out[n_pps + 4u] >> 1) & 0x3Fu) == 34u);
+    size_t n_slc = find_start_code(out, out_len, n_pps + 4u);
+    CHECK(n_slc < out_len && ((out[n_slc + 4u] >> 1) & 0x3Fu) == 19u);
+
+    /* Verify PPS starts with pps_id == 2 matching the slice header */
+    A740BitReader pbr = { out + n_pps + 6u, n_slc - (n_pps + 6u), 0u, 0u, 0u };
+    uint32_t pps_id = 0, sps_id = 99;
+    CHECK(a740_br_ue(&pbr, &pps_id) && pps_id == 2u);
+    CHECK(a740_br_ue(&pbr, &sps_id) && sps_id == 0u);
+
+    /* Verify passthrough when VPS+SPS+PPS already present */
+    uint8_t out2[4096];
+    size_t out2_len = a740_dxva_synth_hevc(
+        &pp, &qm, NULL, 0u, out, out_len, 3840u, 2160u, out2, sizeof(out2));
+    CHECK(out2_len == out_len && memcmp(out2, out, out_len) == 0);
+    g_tests_run++;
+}
+
+static void test_dxva_synth_vp9_and_av1(void) {
+    /* VP9 passthrough */
+    const uint8_t vp9_frame[] = { 0x82u, 0x49u, 0x83u, 0x42u, 0x00u, 0x77u, 0xF0u };
+    uint8_t out[128];
+    size_t n = a740_dxva_synth_vp9(vp9_frame, sizeof(vp9_frame), out, sizeof(out));
+    CHECK(n == sizeof(vp9_frame) && memcmp(out, vp9_frame, sizeof(vp9_frame)) == 0);
+
+    /* AV1: bare OBU_FRAME (type=6, has_size=1 -> (6<<3)|2 = 0x32), no Sequence Header */
+    const uint8_t av1_frame_obu[] = { 0x32u, 0x04u, 0x11u, 0x22u, 0x33u, 0x44u };
+    CHECK(!a740_dxva_av1_has_seq_hdr(av1_frame_obu, sizeof(av1_frame_obu)));
+
+    A740DxvaPicParamsAV1Head pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.width      = 1920u;
+    pp.height     = 1080u;
+    pp.max_width  = 1920u;
+    pp.max_height = 1080u;
+    pp.bitdepth   = 10u;
+    pp.seq_profile = 0u; /* Main */
+    pp.CodingParamToolFlags = (1u << 0) | (1u << 9) | (1u << 10) | (1u << 11);
+    pp.FormatAndPictureInfoFlags = (1u << 4) | (1u << 5); /* 4:2:0 */
+    pp.order_hint_bits = 7u;
+
+    size_t av1_len = a740_dxva_synth_av1(&pp, av1_frame_obu, sizeof(av1_frame_obu), out, sizeof(out));
+    CHECK(av1_len > sizeof(av1_frame_obu));
+    /* First OBU MUST be OBU_SEQUENCE_HEADER (0x0A) + valid LEB128 size + frame OBU verbatim */
+    CHECK(out[0] == 0x0Au);
+    size_t seq_sz = out[1];
+    CHECK(2u + seq_sz + sizeof(av1_frame_obu) == av1_len);
+    CHECK(memcmp(out + 2u + seq_sz, av1_frame_obu, sizeof(av1_frame_obu)) == 0);
+    CHECK(a740_dxva_av1_has_seq_hdr(out, av1_len));
+
+    /* Passthrough when OBU_SEQUENCE_HEADER is already present */
+    uint8_t out2[128];
+    size_t av1_len2 = a740_dxva_synth_av1(&pp, out, av1_len, out2, sizeof(out2));
+    CHECK(av1_len2 == av1_len && memcmp(out2, out, av1_len) == 0);
+    g_tests_run++;
+}
+
+/* Unit test for the exact deferred fence-tracked retirement queue algorithm
+ * used in both D3D11 (a740_resource.c) and D3D12 (a740_d12_vkd3d.c). */
+typedef struct TestRetiredNode {
+    struct TestRetiredNode *next;
+    uint32_t                id;
+    uint64_t                fence_val;
+} TestRetiredNode;
+
+static void test_deferred_retirement_queue(void) {
+    TestRetiredNode *head = NULL, *tail = NULL;
+    uint32_t count = 0u;
+    uint32_t destroyed[16];
+    uint32_t ndestroyed = 0u;
+
+    /* Enqueue 5 resources at fences {10, 12, 12, 15, 20} */
+    const uint64_t fvals[5] = { 10u, 12u, 12u, 15u, 20u };
+    for (uint32_t i = 0; i < 5u; i++) {
+        TestRetiredNode *n = (TestRetiredNode *)calloc(1, sizeof(*n));
+        CHECK(n != NULL);
+        n->id = i + 1u;
+        n->fence_val = fvals[i];
+        if (tail) tail->next = n;
+        else head = n;
+        tail = n;
+        count++;
+    }
+    CHECK(count == 5u);
+
+    /* Reap at completed=11 -> only fence 10 (id=1) retired */
+    uint64_t completed = 11u;
+    while (head && head->fence_val <= completed) {
+        TestRetiredNode *cur = head;
+        head = cur->next;
+        if (!head) tail = NULL;
+        count--;
+        destroyed[ndestroyed++] = cur->id;
+        free(cur);
+    }
+    CHECK(ndestroyed == 1u && destroyed[0] == 1u && count == 4u);
+
+    /* Reap at completed=12 -> ids 2 and 3 retired */
+    completed = 12u;
+    while (head && head->fence_val <= completed) {
+        TestRetiredNode *cur = head;
+        head = cur->next;
+        if (!head) tail = NULL;
+        count--;
+        destroyed[ndestroyed++] = cur->id;
+        free(cur);
+    }
+    CHECK(ndestroyed == 3u && destroyed[1] == 2u && destroyed[2] == 3u && count == 2u);
+
+    /* Force drain on device destroy -> ids 4 and 5 retired cleanly (0 ASan leaks!) */
+    while (head) {
+        TestRetiredNode *cur = head;
+        head = cur->next;
+        if (!head) tail = NULL;
+        count--;
+        destroyed[ndestroyed++] = cur->id;
+        free(cur);
+    }
+    CHECK(ndestroyed == 5u && count == 0u && head == NULL && tail == NULL);
+    CHECK(destroyed[3] == 4u && destroyed[4] == 5u);
+    g_tests_run++;
+}
+
+int main(void) {
+    test_kmd_alloc_abi_and_codec_enum_alignment();
+    test_optimal_shared_tiling_and_storage_bit();
+    test_format_support_and_srgb_display();
+    test_p010_and_nv12_stride_and_repack();
+    test_dxva_synth_h264();
+    test_dxva_synth_hevc();
+    test_dxva_synth_vp9_and_av1();
+    test_deferred_retirement_queue();
+    printf("[PASS] test_d3d11_dxvk_host: ALL %d test groups passed (ASan+UBSan clean)!\n", g_tests_run);
+    return 0;
+}

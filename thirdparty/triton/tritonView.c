@@ -19,64 +19,100 @@
 /* ---------- per-resource view list + rotation support ---------- */
 
 void
-tritonResourceLinkView(PTRITON_RESOURCE r, TRITON_VIEWLINK *l,
-                       TRITON_VIEW_KIND kind)
+tritonResourceLinkView(PTRITON_DEVICE pD, PTRITON_RESOURCE r,
+                       TRITON_VIEWLINK *l, TRITON_VIEW_KIND kind)
 {
+    if (pD) AcquireSRWLockExclusive(&pD->viewListLock);
     l->kind   = kind;
     l->pNext  = r->pViewList;
     l->ppPrev = &r->pViewList;
     if (r->pViewList)
         r->pViewList->ppPrev = &l->pNext;
     r->pViewList = l;
+    if (pD) ReleaseSRWLockExclusive(&pD->viewListLock);
 }
 
 void
-tritonViewUnlink(TRITON_VIEWLINK *l)
+tritonViewUnlink(PTRITON_DEVICE pD, TRITON_VIEWLINK *l)
 {
-    if (!l->ppPrev)
-        return;
-    *l->ppPrev = l->pNext;
-    if (l->pNext)
-        l->pNext->ppPrev = l->ppPrev;
-    l->pNext  = NULL;
-    l->ppPrev = NULL;
+    if (pD) AcquireSRWLockExclusive(&pD->viewListLock);
+    if (l->ppPrev) {
+        *l->ppPrev = l->pNext;
+        if (l->pNext)
+            l->pNext->ppPrev = l->ppPrev;
+        l->pNext  = NULL;
+        l->ppPrev = NULL;
+    }
+    if (pD) ReleaseSRWLockExclusive(&pD->viewListLock);
 }
 
 /* Recreate every host view of r against its (rotated) host resource.
  * The wrapper objects and their DDI handles stay put; only the wrapped
- * host COM view is replaced. Descs are recovered from the old views
- * (GetDesc), so nothing has to be stored at create time. Views created
- * through the WDDM 2.0 *View1 paths come back as base views: the only
- * extension field (PlaneSlice) is video-format-only. */
+ * host COM view is replaced. When ID3D11Device3 is available, preserve
+ * PlaneSlice for planar/video views via *View1::GetDesc1 / Create*View1,
+ * falling back cleanly to base GetDesc / Create*View otherwise. */
 HRESULT
 tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
 {
     TR_TRACE();
     HRESULT worst = S_OK;
     TRITON_VIEWLINK *l;
+    AcquireSRWLockExclusive(&pD->viewListLock);
     for (l = r->pViewList; l; l = l->pNext) {
         HRESULT hr = S_OK;
         switch (l->kind) {
         case TRITON_VIEW_RTV: {
             PTRITON_RTVIEW v = CONTAINING_RECORD(l, TRITON_RTVIEW, link);
-            D3D11_RENDER_TARGET_VIEW_DESC d;
             if (!v->pRTV) break;
-            ID3D11RenderTargetView_GetDesc(v->pRTV, &d);
-            ID3D11RenderTargetView_Release(v->pRTV);
-            v->pRTV = NULL;
-            hr = ID3D11Device1_CreateRenderTargetView(pD->pDev1, r->pResource,
-                                                      &d, &v->pRTV);
+            ID3D11RenderTargetView1 *pOld1 = NULL;
+            if (pD->pDev3 &&
+                SUCCEEDED(ID3D11RenderTargetView_QueryInterface(
+                    v->pRTV, &IID_ID3D11RenderTargetView1, (void **)&pOld1)) &&
+                pOld1) {
+                D3D11_RENDER_TARGET_VIEW_DESC1 d1;
+                ID3D11RenderTargetView1_GetDesc1(pOld1, &d1);
+                ID3D11RenderTargetView1_Release(pOld1);
+                ID3D11RenderTargetView_Release(v->pRTV);
+                v->pRTV = NULL;
+                ID3D11RenderTargetView1 *pNew1 = NULL;
+                hr = ID3D11Device3_CreateRenderTargetView1(
+                    pD->pDev3, r->pResource, &d1, &pNew1);
+                v->pRTV = (ID3D11RenderTargetView *)pNew1;
+            } else {
+                D3D11_RENDER_TARGET_VIEW_DESC d;
+                ID3D11RenderTargetView_GetDesc(v->pRTV, &d);
+                ID3D11RenderTargetView_Release(v->pRTV);
+                v->pRTV = NULL;
+                hr = ID3D11Device1_CreateRenderTargetView(
+                    pD->pDev1, r->pResource, &d, &v->pRTV);
+            }
             break;
         }
         case TRITON_VIEW_SRV: {
             PTRITON_SRVIEW v = CONTAINING_RECORD(l, TRITON_SRVIEW, link);
-            D3D11_SHADER_RESOURCE_VIEW_DESC d;
             if (!v->pSRV) break;
-            ID3D11ShaderResourceView_GetDesc(v->pSRV, &d);
-            ID3D11ShaderResourceView_Release(v->pSRV);
-            v->pSRV = NULL;
-            hr = ID3D11Device1_CreateShaderResourceView(pD->pDev1, r->pResource,
-                                                        &d, &v->pSRV);
+            ID3D11ShaderResourceView1 *pOld1 = NULL;
+            if (pD->pDev3 &&
+                SUCCEEDED(ID3D11ShaderResourceView_QueryInterface(
+                    v->pSRV, &IID_ID3D11ShaderResourceView1, (void **)&pOld1)) &&
+                pOld1) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC1 d1;
+                ID3D11ShaderResourceView1_GetDesc1(pOld1, &d1);
+                ID3D11ShaderResourceView1_Release(pOld1);
+                ID3D11ShaderResourceView_Release(v->pSRV);
+                v->pSRV = NULL;
+                ID3D11ShaderResourceView1 *pNew1 = NULL;
+                hr = ID3D11Device3_CreateShaderResourceView1(
+                    pD->pDev3, r->pResource, &d1, &pNew1);
+                v->pSRV = (ID3D11ShaderResourceView *)pNew1;
+            } else {
+                D3D11_SHADER_RESOURCE_VIEW_DESC d;
+                ID3D11ShaderResourceView_GetDesc(v->pSRV, &d);
+                ID3D11ShaderResourceView_Release(v->pSRV);
+                v->pSRV = NULL;
+                hr = ID3D11Device1_CreateShaderResourceView(
+                    pD->pDev1, r->pResource, &d, &v->pSRV);
+            }
             break;
         }
         case TRITON_VIEW_DSV: {
@@ -92,13 +128,29 @@ tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
         }
         case TRITON_VIEW_UAV: {
             PTRITON_UAVIEW v = CONTAINING_RECORD(l, TRITON_UAVIEW, link);
-            D3D11_UNORDERED_ACCESS_VIEW_DESC d;
             if (!v->pUAV) break;
-            ID3D11UnorderedAccessView_GetDesc(v->pUAV, &d);
-            ID3D11UnorderedAccessView_Release(v->pUAV);
-            v->pUAV = NULL;
-            hr = ID3D11Device1_CreateUnorderedAccessView(pD->pDev1, r->pResource,
-                                                         &d, &v->pUAV);
+            ID3D11UnorderedAccessView1 *pOld1 = NULL;
+            if (pD->pDev3 &&
+                SUCCEEDED(ID3D11UnorderedAccessView_QueryInterface(
+                    v->pUAV, &IID_ID3D11UnorderedAccessView1, (void **)&pOld1)) &&
+                pOld1) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC1 d1;
+                ID3D11UnorderedAccessView1_GetDesc1(pOld1, &d1);
+                ID3D11UnorderedAccessView1_Release(pOld1);
+                ID3D11UnorderedAccessView_Release(v->pUAV);
+                v->pUAV = NULL;
+                ID3D11UnorderedAccessView1 *pNew1 = NULL;
+                hr = ID3D11Device3_CreateUnorderedAccessView1(
+                    pD->pDev3, r->pResource, &d1, &pNew1);
+                v->pUAV = (ID3D11UnorderedAccessView *)pNew1;
+            } else {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC d;
+                ID3D11UnorderedAccessView_GetDesc(v->pUAV, &d);
+                ID3D11UnorderedAccessView_Release(v->pUAV);
+                v->pUAV = NULL;
+                hr = ID3D11Device1_CreateUnorderedAccessView(
+                    pD->pDev1, r->pResource, &d, &v->pUAV);
+            }
             break;
         }
         }
@@ -107,6 +159,7 @@ tritonResourceRecreateViews(PTRITON_DEVICE pD, PTRITON_RESOURCE r)
             worst = hr;
         }
     }
+    ReleaseSRWLockExclusive(&pD->viewListLock);
     return worst;
 }
 
@@ -207,17 +260,17 @@ tritonCreateRenderTargetView(D3D10DDI_HDEVICE hDevice,
         tritonSetError(pD, hr);
         return;
     }
-    tritonResourceLinkView(r, &v->link, TRITON_VIEW_RTV);
+    tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_RTV);
 }
 
 void APIENTRY
 tritonDestroyRenderTargetView(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRENDERTARGETVIEW hRTV)
 {
     TR_TRACE();
-    (void)hDevice;
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDevice.pDrvPrivate);
     PTRITON_RTVIEW v = (PTRITON_RTVIEW)(hRTV.pDrvPrivate);
     if (!v) return;
-    tritonViewUnlink(&v->link);
+    tritonViewUnlink(pD, &v->link);
     if (v->pRTV) { ID3D11RenderTargetView_Release(v->pRTV); v->pRTV = NULL; }
     v->pResource = NULL;
 }
@@ -445,16 +498,17 @@ tritonCreateSRV(D3D10DDI_HDEVICE hDevice,
 
     HRESULT hr = ID3D11Device1_CreateShaderResourceView(pD->pDev1, r->pResource, &d, &v->pSRV);
     if (FAILED(hr)) { TR_LOG("CreateSRV: 0x%08lx", hr); v->pSRV = NULL; tritonSetError(pD, hr); return; }
-    tritonResourceLinkView(r, &v->link, TRITON_VIEW_SRV);
+    tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_SRV);
 }
 
 void APIENTRY
 tritonDestroySRV(D3D10DDI_HDEVICE hDev, D3D10DDI_HSHADERRESOURCEVIEW hSRV)
 {
     TR_TRACE();
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDev.pDrvPrivate);
     PTRITON_SRVIEW v = (PTRITON_SRVIEW)(hSRV.pDrvPrivate);
     if (!v) return;
-    tritonViewUnlink(&v->link);
+    tritonViewUnlink(pD, &v->link);
     if (v->pSRV) { ID3D11ShaderResourceView_Release(v->pSRV); v->pSRV = NULL; }
     v->pResource = NULL;
 }
@@ -529,16 +583,17 @@ tritonCreateDSV(D3D10DDI_HDEVICE hDevice,
     }
     HRESULT hr = ID3D11Device1_CreateDepthStencilView(pD->pDev1, r->pResource, &d, &v->pDSV);
     if (FAILED(hr)) { TR_LOG("CreateDSV: 0x%08lx", hr); v->pDSV = NULL; tritonSetError(pD, hr); return; }
-    tritonResourceLinkView(r, &v->link, TRITON_VIEW_DSV);
+    tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_DSV);
 }
 
 void APIENTRY
 tritonDestroyDSV(D3D10DDI_HDEVICE hDev, D3D10DDI_HDEPTHSTENCILVIEW hDSV)
 {
     TR_TRACE();
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDev.pDrvPrivate);
     PTRITON_DSVIEW v = (PTRITON_DSVIEW)(hDSV.pDrvPrivate);
     if (!v) return;
-    tritonViewUnlink(&v->link);
+    tritonViewUnlink(pD, &v->link);
     if (v->pDSV) { ID3D11DepthStencilView_Release(v->pDSV); v->pDSV = NULL; }
     v->pResource = NULL;
 }
@@ -611,16 +666,17 @@ tritonCreateUAV(D3D10DDI_HDEVICE hDevice,
     }
     HRESULT hr = ID3D11Device1_CreateUnorderedAccessView(pD->pDev1, r->pResource, &d, &v->pUAV);
     if (FAILED(hr)) { TR_LOG("CreateUAV: 0x%08lx", hr); v->pUAV = NULL; tritonSetError(pD, hr); return; }
-    tritonResourceLinkView(r, &v->link, TRITON_VIEW_UAV);
+    tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_UAV);
 }
 
 void APIENTRY
 tritonDestroyUAV(D3D10DDI_HDEVICE hDev, D3D11DDI_HUNORDEREDACCESSVIEW hUAV)
 {
     TR_TRACE();
+    PTRITON_DEVICE pD = (PTRITON_DEVICE)(hDev.pDrvPrivate);
     PTRITON_UAVIEW v = (PTRITON_UAVIEW)(hUAV.pDrvPrivate);
     if (!v) return;
-    tritonViewUnlink(&v->link);
+    tritonViewUnlink(pD, &v->link);
     if (v->pUAV) { ID3D11UnorderedAccessView_Release(v->pUAV); v->pUAV = NULL; }
     v->pResource = NULL;
 }
@@ -854,7 +910,7 @@ tritonCreateSRV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
         pD->pDev3, r->pResource, &d, &pView1);
     if (FAILED(hr)) { TR_LOG("CreateSRV_WDDM2_0: 0x%08lx", hr); pView1 = NULL; tritonSetError(pD, hr); }
     v->pSRV = (ID3D11ShaderResourceView *)pView1;
-    if (v->pSRV) tritonResourceLinkView(r, &v->link, TRITON_VIEW_SRV);
+    if (v->pSRV) tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_SRV);
 }
 
 SIZE_T APIENTRY
@@ -958,7 +1014,7 @@ tritonCreateRenderTargetView_WDDM2_0(D3D10DDI_HDEVICE hDevice,
         pD->pDev3, r->pResource, &d, &pView1);
     if (FAILED(hr)) { TR_LOG("CreateRTV_WDDM2_0: 0x%08lx", hr); pView1 = NULL; tritonSetError(pD, hr); }
     v->pRTV = (ID3D11RenderTargetView *)pView1;
-    if (v->pRTV) tritonResourceLinkView(r, &v->link, TRITON_VIEW_RTV);
+    if (v->pRTV) tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_RTV);
 }
 
 SIZE_T APIENTRY
@@ -1049,7 +1105,7 @@ tritonCreateUAV_WDDM2_0(D3D10DDI_HDEVICE hDevice,
         pD->pDev3, r->pResource, &d, &pView1);
     if (FAILED(hr)) { TR_LOG("CreateUAV_WDDM2_0: 0x%08lx", hr); pView1 = NULL; tritonSetError(pD, hr); }
     v->pUAV = (ID3D11UnorderedAccessView *)pView1;
-    if (v->pUAV) tritonResourceLinkView(r, &v->link, TRITON_VIEW_UAV);
+    if (v->pUAV) tritonResourceLinkView(pD, r, &v->link, TRITON_VIEW_UAV);
 }
 
 /* WDDM 2.0 Flush(ContextType, FlushFlags).

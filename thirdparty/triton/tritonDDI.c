@@ -1051,6 +1051,8 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetSupportedVersions(
         D3DWDDM1_3_DDI_SUPPORTED,
         D3DWDDM2_0_DDI_SUPPORTED,
         D3DWDDM2_1_DDI_SUPPORTED,
+        D3DWDDM2_2_DDI_SUPPORTED,
+        D3DWDDM2_3_DDI_SUPPORTED,
     };
     const UINT32 kCount = sizeof(versions) / sizeof(versions[0]);
 
@@ -1087,7 +1089,10 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
     switch (pArgs->Type) {
     case D3D11DDICAPS_THREADING: {
         D3D11DDI_THREADING_CAPS *pCaps = (D3D11DDI_THREADING_CAPS *)pArgs->pData;
-        pCaps->Caps = 0; /* no driver-concurrent creates, no commandlists */
+        /* DriverConcurrentCreates (free-threaded object/resource/shader/view
+         * creation): DXVK's ID3D11Device is thread-safe, nextShaderCookie is
+         * atomic, and per-resource view lists are SRWLOCK-guarded. */
+        pCaps->Caps = D3D11DDICAPS_FREETHREADED;
         break;
     }
     case D3D11DDICAPS_SHADER: {
@@ -1166,6 +1171,31 @@ TRITON_LAYER_EXPORT HRESULT APIENTRY tritonGetCaps(
         D3DWDDM2_0DDI_GPUVA_CAPS_DATA *pCaps =
             (D3DWDDM2_0DDI_GPUVA_CAPS_DATA *)pArgs->pData;
         pCaps->MaxGPUVirtualAddressBitsPerResource = 39;
+        break;
+    }
+    case D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: {
+        /* Tier 2 Tiled Resources (DXVK sparse + Turnip A740 sparse binding).
+         * Per WDK spec, reporting Tier 2 also enables MinMaxFiltering=TRUE in
+         * the runtime's D3D11_FEATURE_DATA_D3D11_OPTIONS1 query. */
+        D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1 *pCaps =
+            (D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1 *)pArgs->pData;
+        if (pArgs->DataSize >= sizeof(*pCaps)) {
+            pCaps->TiledResourcesSupportFlags =
+                D3DWDDM1_3DDI_TILED_RESOURCES_TIER_1_SUPPORTED |
+                D3DWDDM1_3DDI_TILED_RESOURCES_TIER_2_SUPPORTED;
+        }
+        break;
+    }
+    case D3DWDDM2_0DDICAPS_D3D11_OPTIONS2: {
+        /* Turnip A740 supports VK_EXT_conservative_rasterization (Tier 2).
+         * TypedUAVLoadAdditionalFormats is advertised via D3D11DDICAPS_SHADER
+         * and UnifiedMemoryArchitecture via D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE. */
+        D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA *pCaps =
+            (D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA *)pArgs->pData;
+        if (pArgs->DataSize >= sizeof(*pCaps)) {
+            pCaps->ConservativeRasterizationTier =
+                D3DWDDM2_0DDI_CONSERVATIVE_RASTERIZATION_TIER_2;
+        }
         break;
     }
     case D3DWDDM2_0DDICAPS_D3D11_OPTIONS3: {

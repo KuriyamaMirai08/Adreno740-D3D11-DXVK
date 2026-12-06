@@ -17,7 +17,17 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../../kmd/src/adreno740_escape.h"
+#if defined(__has_include)
+#  if __has_include("../../kmd/src/adreno740_escape.h")
+#    include "../../kmd/src/adreno740_escape.h"
+#  elif __has_include("adreno740_escape.h")
+#    include "adreno740_escape.h"
+#  else
+#    include "../../kmd/src/adreno740_escape.h"
+#  endif
+#else
+#  include "../../kmd/src/adreno740_escape.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +45,9 @@ extern "C" {
 #define A740_D11_ALLOC_TAG_MASK    0xFFFFFFF0u
 #define A740_D11_ALLOC_TAG_LINEAR  0xA740D110u
 #define A740_D11_ALLOC_TAG_OPTIMAL 0xA740D111u
+/* Bit 24 of topazgpu_alloc::reserved[4]: producer requested UAV / VK_IMAGE_USAGE_STORAGE_BIT
+ * on an optimal shared texture (consumer must match so Turnip UBWC eligibility agrees). */
+#define A740_D11_ALLOC_OPT_STORAGE_BIT (1u << 24)
 
 /* Portable DXGI_FORMAT numeric constants matching dxgiformat.h */
 #define A740_DXGI_FORMAT_UNKNOWN                  0u
@@ -155,6 +168,8 @@ extern "C" {
 #define A740_D3DDDIFMT_A2B10G10R10    31u
 #define A740_D3DDDIFMT_A8B8G8R8       32u
 #define A740_D3DDDIFMT_A16B16G16R16F  113u
+#define A740_D3DDDIFMT_NV12           0x3231564Eu /* MAKEFOURCC('N','V','1','2') */
+#define A740_D3DDDIFMT_P010           0x30313050u /* MAKEFOURCC('P','0','1','0') */
 
 /* Portable 16-byte GUID for host-testable D3D11VA profile matching */
 typedef struct A740Guid16 {
@@ -164,11 +179,11 @@ typedef struct A740Guid16 {
     uint8_t  Data4[8];
 } A740Guid16;
 
-/* Codec IDs matching QcomIris/kmd/win_iris_ioctl.h */
-#define A740_IRIS_CODEC_H264 1u
-#define A740_IRIS_CODEC_HEVC 2u
-#define A740_IRIS_CODEC_VP9  3u
-#define A740_IRIS_CODEC_AV1  4u
+/* Codec IDs matching win_iris_ioctl.h (IRIS_CODEC_H264=0 .. IRIS_CODEC_AV1=3) */
+#define A740_IRIS_CODEC_H264 0u
+#define A740_IRIS_CODEC_HEVC 1u
+#define A740_IRIS_CODEC_VP9  2u
+#define A740_IRIS_CODEC_AV1  3u
 
 static inline bool a740_d11_is_block_compressed(uint32_t dxgi_fmt) {
     return (dxgi_fmt >= A740_DXGI_FORMAT_BC1_TYPELESS && dxgi_fmt <= A740_DXGI_FORMAT_BC5_SNORM) ||
@@ -268,14 +283,20 @@ static inline uint32_t a740_d11_dxgi_bpp_or_y_bpp(uint32_t dxgi_fmt) {
 }
 
 /*
- * Single-mip, single-slice, 1x non-compressed 2D shared/present/primary
- * textures MUST use VK_IMAGE_TILING_LINEAR so Adreno740.sys DPU9 scanout,
- * KMD CPU Blt, Turnip Vulkan WSI, OpenGL WGL, QcomIris video, and D3D12
- * interop all share the exact same linear pages with zero tiling mismatch.
+ * Shared 2D texture tiling selection (UBWC 4.0 + Macrotiling vs Linear):
+ *  - Primary / presentable surfaces MUST use VK_IMAGE_TILING_LINEAR for DPU9 scanout & KMD CPU Blt.
+ *  - Planar YUV (NV12/P010/P016) shared surfaces use VK_IMAGE_TILING_LINEAR for QcomIris zero-copy.
+ *  - Multi-mip, array, MSAA, and BC1..BC7 shared textures MUST use VK_IMAGE_TILING_OPTIMAL.
+ *  - Modern NTHANDLE / KEYEDMUTEX non-primary non-present non-YUV shared 2D textures
+ *    (DWM Mica/Acrylic blur intermediates, DirectComposition, Edge/Chromium ANGLE, Electron,
+ *    D3D11<->D3D12 interop) use VK_IMAGE_TILING_OPTIMAL (UBWC 4.0 + Macrotiling) and tag
+ *    A740_D11_ALLOC_TAG_OPTIMAL so both D3D11 and D3D12 OpenResource import identically.
+ *  - Plain legacy MISC_SHARED (without NTHANDLE or KEYEDMUTEX, e.g. Turnip wsi_common_win32.cpp
+ *    swapchain interop / WGL) stays VK_IMAGE_TILING_LINEAR.
  */
-static inline bool a740_d11_should_use_linear_shared(
+static inline bool a740_d11_should_use_linear_shared_ex(
     uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
-    uint32_t dxgi_fmt, bool is_primary_or_present)
+    uint32_t dxgi_fmt, bool is_primary_or_present, uint32_t d3d11_misc_flags)
 {
     if (is_primary_or_present)
         return true;
@@ -283,7 +304,20 @@ static inline bool a740_d11_should_use_linear_shared(
         return false;
     if (a740_d11_is_block_compressed(dxgi_fmt))
         return false;
+    if (a740_d11_is_planar_yuv(dxgi_fmt))
+        return true;
+    if ((d3d11_misc_flags & (A740_D3D11_MISC_SHARED_NTHANDLE | A740_D3D11_MISC_SHARED_KEYEDMUTEX)) != 0u)
+        return false;
     return true;
+}
+
+static inline bool a740_d11_should_use_linear_shared(
+    uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
+    uint32_t dxgi_fmt, bool is_primary_or_present)
+{
+    return a740_d11_should_use_linear_shared_ex(
+        mip_levels, array_size, sample_count, dxgi_fmt,
+        is_primary_or_present, A740_D3D11_MISC_SHARED);
 }
 
 /*
@@ -327,6 +361,10 @@ static inline uint32_t a740_d11_d3dfmt_from_dxgi(uint32_t dxgi_fmt) {
         case A740_DXGI_FORMAT_R16G16B16A16_FLOAT:
         case A740_DXGI_FORMAT_R16G16B16A16_TYPELESS:
             return A740_D3DDDIFMT_A16B16G16R16F;
+        case A740_DXGI_FORMAT_NV12:
+            return A740_D3DDDIFMT_NV12;
+        case A740_DXGI_FORMAT_P010:
+            return A740_D3DDDIFMT_P010;
         default:
             return 0u;
     }
@@ -343,6 +381,8 @@ static inline uint32_t a740_d11_dxgi_from_alloc(const struct topazgpu_alloc *a) 
         case A740_D3DDDIFMT_A2B10G10R10:   return A740_DXGI_FORMAT_R10G10B10A2_UNORM;
         case A740_D3DDDIFMT_A8B8G8R8:      return A740_DXGI_FORMAT_R8G8B8A8_UNORM;
         case A740_D3DDDIFMT_A16B16G16R16F: return A740_DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case A740_D3DDDIFMT_NV12:          return A740_DXGI_FORMAT_NV12;
+        case A740_D3DDDIFMT_P010:          return A740_DXGI_FORMAT_P010;
         case A740_D3DDDIFMT_A8R8G8B8:
         default:                           return A740_DXGI_FORMAT_B8G8R8A8_UNORM;
     }
@@ -350,6 +390,11 @@ static inline uint32_t a740_d11_dxgi_from_alloc(const struct topazgpu_alloc *a) 
 
 static inline bool a740_d11_alloc_is_optimal(const struct topazgpu_alloc *a) {
     return a && (a->reserved[0] == A740_D11_ALLOC_TAG_OPTIMAL);
+}
+
+static inline bool a740_d11_alloc_has_storage(const struct topazgpu_alloc *a) {
+    return a && ((a->reserved[0] & A740_D11_ALLOC_TAG_MASK) == A740_D11_ALLOC_TAG_LINEAR) &&
+           ((a->reserved[4] & A740_D11_ALLOC_OPT_STORAGE_BIT) != 0u);
 }
 
 static inline void a740_d11_alloc_unpack_dims(
@@ -455,8 +500,11 @@ static inline uint32_t a740_d11_augment_format_support(uint32_t dxgi_fmt, uint32
                    A740_DDI_FMT_VIDEO_PROCESSOR_OUTPUT |
                    A740_DDI_FMT_VIDEO_ENCODER;
         case A740_DXGI_FORMAT_B8G8R8A8_UNORM:
+        case A740_DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         case A740_DXGI_FORMAT_B8G8R8X8_UNORM:
+        case A740_DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         case A740_DXGI_FORMAT_R8G8B8A8_UNORM:
+        case A740_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         case A740_DXGI_FORMAT_R10G10B10A2_UNORM:
         case A740_DXGI_FORMAT_R16G16B16A16_FLOAT:
             return base_support |

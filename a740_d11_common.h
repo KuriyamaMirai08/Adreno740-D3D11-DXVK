@@ -72,6 +72,13 @@ typedef struct A740D11Adapter {
     X(GetImageSubresourceLayout) \
     X(GetMemoryWin32HandleKHR)
 
+typedef struct A740D11RetiredVk {
+    struct A740D11RetiredVk *next;
+    VkImage                  vk_image;
+    VkDeviceMemory           vk_memory;
+    UINT64                   fence_value;
+} A740D11RetiredVk;
+
 typedef struct A740D11Device {
     /* MUST be at offset 0 so triton's (PTRITON_DEVICE)hDevice.pDrvPrivate works! */
     TRITON_DEVICE           base;
@@ -81,7 +88,17 @@ typedef struct A740D11Device {
     /* Optional DXVK GPU Video Processor COM interfaces (queried from pDev1/pCtx1) */
     ID3D11VideoDevice       *pVideoDev;
     ID3D11VideoContext      *pVideoCtx;
+    ID3D11VideoContext1     *pVideoCtx1;
+    ID3D11PixelShader       *pBlitPSRot;
     volatile LONG            has_shared_resources;
+
+    /* Per-device deferred retirement queue for external VkImage/VkDeviceMemory
+     * keyed by base.pPresentFence timeline values (zero CPU-idle stalls on DestroyResource). */
+    CRITICAL_SECTION         retire_lock;
+    BOOL                     retire_lock_init;
+    A740D11RetiredVk        *retired_head;
+    A740D11RetiredVk        *retired_tail;
+    UINT                     retired_count;
 
     /* WDDM 2.0+ paging queue sync object for MakeResident E_PENDING waits */
     D3DKMT_HANDLE            hPagingSyncObj;
@@ -118,6 +135,7 @@ HRESULT a740_make_resident(A740D11Device *device, D3DKMT_HANDLE hAlloc);
 void    a740_evict(A740D11Device *device, D3DKMT_HANDLE hAlloc);
 
 /* Resource entrypoints */
+void    a740_reap_retired_vk(A740D11Device *device, BOOL force_drain);
 SIZE_T  APIENTRY a740_calc_resource_size(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *pArgs);
 SIZE_T  APIENTRY a740_calc_opened_resource_size(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pArgs);
 VOID    APIENTRY a740_create_resource(D3D10DDI_HDEVICE hDevice, const D3D11DDIARG_CREATERESOURCE *pArgs, D3D10DDI_HRESOURCE hResource, D3D10DDI_HRTRESOURCE hRTResource);

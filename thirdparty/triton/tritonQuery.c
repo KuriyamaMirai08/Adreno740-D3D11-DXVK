@@ -522,11 +522,16 @@ tritonCheckFormatSupport(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT *pOu
      * can never be MSAA targets, but they are the only way to READ an MSAA
      * depth resource, so they must carry MULTISAMPLE_LOAD whenever their
      * family multisamples; and every MSAA target is itself loadable. */
-    if (*pOut & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET)
+    if (*pOut & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) {
         *pOut |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
-    else if (tritonMsaaReadOnlyDepthView(Format) &&
-             tritonMsaaFamilyQuality(pD, Format, 4) > 0)
+#ifdef D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE
+        if (s1 & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE)
+            *pOut |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE;
+#endif
+    } else if (tritonMsaaReadOnlyDepthView(Format) &&
+               tritonMsaaFamilyQuality(pD, Format, 4) > 0) {
         *pOut |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+    }
 
     TR_LOG_HOT("CheckFormatSupport fmt=%u -> ddi=0x%08x (host s1=0x%08x s2=0x%08x)",
            (UINT)Format, *pOut, s1, s2);
@@ -658,12 +663,62 @@ tritonClearView(D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
     }
 }
 
+static DXGI_FORMAT tritonDirectFlipCanonicalFormat(DXGI_FORMAT fmt)
+{
+    switch (fmt) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return fmt;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
 void APIENTRY
 tritonCheckDirectFlipSupport(D3D10DDI_HDEVICE hDev, D3D10DDI_HRESOURCE hRes, D3D10DDI_HRESOURCE hRes2,
                              UINT flags, BOOL *pSupported)
 {
     TR_TRACE();
-    if (pSupported) *pSupported = FALSE;
+    (void)hDev;
+    (void)flags;
+    if (!pSupported) return;
+    *pSupported = FALSE;
+
+    PTRITON_RESOURCE r1 = (PTRITON_RESOURCE)(hRes.pDrvPrivate);
+    PTRITON_RESOURCE r2 = (PTRITON_RESOURCE)(hRes2.pDrvPrivate);
+    if (!r1 || !r2 || !r1->pResource || !r2->pResource)
+        return;
+    if (r1->Dimension != D3D10DDIRESOURCE_TEXTURE2D ||
+        r2->Dimension != D3D10DDIRESOURCE_TEXTURE2D)
+        return;
+    if (r1->Width == 0 || r1->Height == 0 ||
+        r1->Width != r2->Width || r1->Height != r2->Height)
+        return;
+    if (r1->MipLevels > 1 || r2->MipLevels > 1 ||
+        r1->ArraySize > 1 || r2->ArraySize > 1 ||
+        r1->SampleDesc.Count > 1 || r2->SampleDesc.Count > 1)
+        return;
+
+    const DXGI_FORMAT f1 = tritonDirectFlipCanonicalFormat(r1->Format);
+    const DXGI_FORMAT f2 = tritonDirectFlipCanonicalFormat(r2->Format);
+    if (f1 == DXGI_FORMAT_UNKNOWN || f1 != f2)
+        return;
+
+    const BOOL p1 = r1->IsPresentable || ((r1->BindFlags & D3D10_DDI_BIND_PRESENT) != 0);
+    const BOOL p2 = r2->IsPresentable || ((r2->BindFlags & D3D10_DDI_BIND_PRESENT) != 0);
+    if (!p1 || !p2)
+        return;
+
+    *pSupported = TRUE;
 }
 
 void APIENTRY

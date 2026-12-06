@@ -24,6 +24,12 @@
 #include "a740_dxvk.h"
 #include "win_iris_ioctl.h"
 #include "iris_bitstream_norm.h"
+#include "a740_dxva_synth.h"
+
+static_assert(A740_IRIS_CODEC_H264 == IRIS_CODEC_H264, "H264 codec enum mismatch");
+static_assert(A740_IRIS_CODEC_HEVC == IRIS_CODEC_HEVC, "HEVC codec enum mismatch");
+static_assert(A740_IRIS_CODEC_VP9  == IRIS_CODEC_VP9,  "VP9 codec enum mismatch");
+static_assert(A740_IRIS_CODEC_AV1  == IRIS_CODEC_AV1,  "AV1 codec enum mismatch");
 
 /* =========================================================================
  * Private Driver Objects
@@ -40,14 +46,25 @@ struct A740VideoDecoder {
     D3D11_1DDI_VIDEO_DECODER_DESC   desc;
     D3D11_1DDI_VIDEO_DECODER_CONFIG config;
     uint32_t                        codec;
+    bool                            is10Bit;
     HANDLE                          hDev;
     uint32_t                        sessionHandle;
     uint32_t                        outStride;
     uint32_t                        outHeight;
     uint64_t                        frameIdx;
     A740VideoDecoderOutputView     *activeView;
+    uint8_t                        *ppBuf;
+    size_t                          ppCap;
+    size_t                          ppLen;
+    uint8_t                        *qmBuf;
+    size_t                          qmCap;
+    size_t                          qmLen;
+    uint8_t                        *scBuf;
+    size_t                          scCap;
+    size_t                          scLen;
     uint8_t                        *bsBuf;
     size_t                          bsCap;
+    size_t                          bsLen;
     uint8_t                        *normBuf;
     size_t                          normCap;
     uint8_t                        *ioBuf;
@@ -116,15 +133,12 @@ static bool a740_video_decode_enabled(void) {
     static int s_cached = -1;
     if (s_cached < 0) {
         char buf[16];
-        /* Default OFF: DXVA2 H.264/HEVC passes raw slice buffers + separate
-         * DXVA_PicParams (without SPS/PPS NALUs), which QcomIris's current
-         * Annex-B frame IOCTL cannot decode without SPS/PPS synthesis. Keeping
-         * ID3D11VideoDevice + DXVK GPU ID3D11VideoProcessor enabled with 0 HW
-         * decode profiles gives crisp, zero-black-frame Media Foundation
-         * playback via SW decode + GPU VideoProcessor + shared textures.
-         * Opt-in for Iris DXVA testing: ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE=1 */
+        /* Enabled by default: DXVA PicParams + Qmatrix + SliceControl -> Annex-B
+         * (H.264/HEVC) and OBU/frame (AV1/VP9) synthesis produces standards-compliant
+         * bitstreams for \\.\QcomIris. Set ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE=0
+         * to explicitly force software decode fallback. */
         DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE", buf, sizeof(buf));
-        s_cached = (n > 0 && buf[0] == '1') ? 1 : 0;
+        s_cached = (n > 0 && buf[0] == '0') ? 0 : 1;
     }
     return s_cached != 0;
 }
@@ -174,23 +188,36 @@ static VOID APIENTRY Video_GetDecoderConfig(
     D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
     UINT Index, D3D11_1DDI_VIDEO_DECODER_CONFIG *pConfig)
 {
-    (void)hDevice; (void)pDesc; (void)Index;
+    (void)hDevice; (void)Index;
     if (!pConfig)
         return;
     memset(pConfig, 0, sizeof(*pConfig));
     memcpy(&pConfig->guidConfigBitstreamEncryption, &kA740DxvaNoEncrypt, sizeof(GUID));
     memcpy(&pConfig->guidConfigMBcontrolEncryption, &kA740DxvaNoEncrypt, sizeof(GUID));
     memcpy(&pConfig->guidConfigResidDiffEncryption, &kA740DxvaNoEncrypt, sizeof(GUID));
-    pConfig->ConfigBitstreamRaw             = 2u; /* Raw VLD slice/Annex-B bitstream */
+    uint32_t codec = A740_IRIS_CODEC_H264;
+    if (pDesc)
+        (void)a740_d11_video_profile_to_codec(&pDesc->Guid, &codec, NULL);
+    /* Microsoft DXVA spec: VP9 & AV1 require ConfigBitstreamRaw = 1 (complete frame
+     * bitstream); H.264 & HEVC short-format VLD use ConfigBitstreamRaw = 2. */
+    pConfig->ConfigBitstreamRaw =
+        (codec == A740_IRIS_CODEC_VP9 || codec == A740_IRIS_CODEC_AV1) ? 1u : 2u;
     pConfig->ConfigMinRenderTargetBuffCount = 4u;
 }
 
 static VOID APIENTRY Video_GetDecoderBufferTypeCount(
     D3D10DDI_HDEVICE hDevice, const D3D11_1DDI_VIDEO_DECODER_DESC *pDesc, UINT *pCount)
 {
-    (void)hDevice; (void)pDesc;
-    if (pCount)
-        *pCount = 3;
+    (void)hDevice;
+    if (!pCount)
+        return;
+    uint32_t codec = A740_IRIS_CODEC_H264;
+    if (pDesc && a740_d11_video_profile_to_codec(&pDesc->Guid, &codec, NULL) &&
+        (codec == A740_IRIS_CODEC_VP9 || codec == A740_IRIS_CODEC_AV1)) {
+        *pCount = 3u;
+    } else {
+        *pCount = 4u;
+    }
 }
 
 static VOID APIENTRY Video_GetDecoderBufferInfo(
@@ -203,21 +230,48 @@ static VOID APIENTRY Video_GetDecoderBufferInfo(
     memset(pInfo, 0, sizeof(*pInfo));
     UINT w = (pDesc && pDesc->SampleWidth)  ? pDesc->SampleWidth  : 1920u;
     UINT h = (pDesc && pDesc->SampleHeight) ? pDesc->SampleHeight : 1080u;
-    switch (Index) {
-        case 0:
-            pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
-            pInfo->Size = 4096u;
-            break;
-        case 1:
-            pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
-            pInfo->Size = 65536u;
-            break;
-        default:
-            pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM;
-            pInfo->Size = w * h * 2u;
-            if (pInfo->Size < (2u * 1024u * 1024u))
-                pInfo->Size = 2u * 1024u * 1024u;
-            break;
+    uint32_t codec = A740_IRIS_CODEC_H264;
+    bool is_vp9_av1 = pDesc &&
+        a740_d11_video_profile_to_codec(&pDesc->Guid, &codec, NULL) &&
+        (codec == A740_IRIS_CODEC_VP9 || codec == A740_IRIS_CODEC_AV1);
+    if (is_vp9_av1) {
+        switch (Index) {
+            case 0:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
+                pInfo->Size = 4096u;
+                break;
+            case 1:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
+                pInfo->Size = 65536u;
+                break;
+            default:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM;
+                pInfo->Size = w * h * 2u;
+                if (pInfo->Size < (2u * 1024u * 1024u))
+                    pInfo->Size = 2u * 1024u * 1024u;
+                break;
+        }
+    } else {
+        switch (Index) {
+            case 0:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
+                pInfo->Size = 4096u;
+                break;
+            case 1:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX;
+                pInfo->Size = 4096u;
+                break;
+            case 2:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
+                pInfo->Size = 65536u;
+                break;
+            default:
+                pInfo->Type = D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM;
+                pInfo->Size = w * h * 2u;
+                if (pInfo->Size < (2u * 1024u * 1024u))
+                    pInfo->Size = 2u * 1024u * 1024u;
+                break;
+        }
     }
     pInfo->Usage = D3D10_DDI_USAGE_DYNAMIC;
 }
@@ -248,9 +302,11 @@ static HRESULT APIENTRY Video_CreateDecoder(
     dec->desc      = pCreate->Desc;
     dec->config    = pCreate->Config;
     dec->codec     = codec;
+    dec->is10Bit   = (pCreate->Desc.OutputFormat == DXGI_FORMAT_P010);
     dec->hDev      = INVALID_HANDLE_VALUE;
-    dec->outStride = (pCreate->Desc.SampleWidth + 127u) & ~127u;
     dec->outHeight = (pCreate->Desc.SampleHeight + 31u) & ~31u;
+    dec->outStride = a740_d11_iris_row_bytes(
+        0u, pCreate->Desc.SampleWidth, dec->outHeight, 0u, dec->is10Bit);
 
     HANDLE hDev = a740_open_iris_device();
     if (hDev == INVALID_HANDLE_VALUE) {
@@ -274,11 +330,15 @@ static HRESULT APIENTRY Video_CreateDecoder(
 
     dec->hDev          = hDev;
     dec->sessionHandle = resp.session_handle;
-    if (resp.output_width)  dec->outStride = resp.output_width;
     if (resp.output_height) dec->outHeight = resp.output_height;
-    A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%u h=%u)",
+    if (resp.output_width) {
+        dec->outStride = a740_d11_iris_row_bytes(
+            resp.output_width, pCreate->Desc.SampleWidth,
+            dec->outHeight, resp.output_size, dec->is10Bit);
+    }
+    A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%uB h=%u 10bit=%d)",
               dec->sessionHandle, codec, pCreate->Desc.SampleWidth, pCreate->Desc.SampleHeight,
-              dec->outStride, dec->outHeight);
+              dec->outStride, dec->outHeight, (int)dec->is10Bit);
     return S_OK;
 }
 
@@ -297,10 +357,13 @@ static VOID APIENTRY Video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_H
         CloseHandle(dec->hDev);
         dec->hDev = INVALID_HANDLE_VALUE;
     }
-    free(dec->bsBuf);   dec->bsBuf   = NULL;
-    free(dec->normBuf); dec->normBuf = NULL;
-    free(dec->ioBuf);   dec->ioBuf   = NULL;
-    free(dec->packBuf); dec->packBuf = NULL;
+    free(dec->ppBuf);   dec->ppBuf   = NULL; dec->ppCap   = 0u; dec->ppLen = 0u;
+    free(dec->qmBuf);   dec->qmBuf   = NULL; dec->qmCap   = 0u; dec->qmLen = 0u;
+    free(dec->scBuf);   dec->scBuf   = NULL; dec->scCap   = 0u; dec->scLen = 0u;
+    free(dec->bsBuf);   dec->bsBuf   = NULL; dec->bsCap   = 0u; dec->bsLen = 0u;
+    free(dec->normBuf); dec->normBuf = NULL; dec->normCap = 0u;
+    free(dec->ioBuf);   dec->ioBuf   = NULL; dec->ioCap   = 0u;
+    free(dec->packBuf); dec->packBuf = NULL; dec->packCap = 0u;
 }
 
 static HRESULT APIENTRY Video_DecoderExtension(
@@ -309,6 +372,17 @@ static HRESULT APIENTRY Video_DecoderExtension(
 {
     (void)hDevice; (void)hDecode; (void)pExt;
     return S_OK;
+}
+
+static bool a740_video_ensure_cap(uint8_t **buf, size_t *cap, size_t need) {
+    if (*cap >= need)
+        return true;
+    uint8_t *nb = static_cast<uint8_t *>(realloc(*buf, need));
+    if (!nb)
+        return false;
+    *buf = nb;
+    *cap = need;
+    return true;
 }
 
 static HRESULT APIENTRY Video_DecoderBeginFrame(
@@ -320,68 +394,88 @@ static HRESULT APIENTRY Video_DecoderBeginFrame(
     if (!dec || !pBegin)
         return E_INVALIDARG;
     dec->activeView = static_cast<A740VideoDecoderOutputView *>(pBegin->hOutputView.pDrvPrivate);
+    dec->ppLen      = 0u;
+    dec->qmLen      = 0u;
+    dec->scLen      = 0u;
+    dec->bsLen      = 0u;
     return S_OK;
 }
 
-static VOID APIENTRY Video_DecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode) {
-    A740D11Device *dev    = cast_dev(hDevice);
-    A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(hDecode.pDrvPrivate);
-    if (dec)
-        dec->activeView = NULL;
-    if (dev && dev->base.pCtx1)
-        dev->base.pCtx1->Flush();
-}
-
-static HRESULT APIENTRY Video_DecoderSubmitBuffers(
-    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
-    UINT BufferCount, const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *pBuffers)
-{
-    A740D11Device *dev    = cast_dev(hDevice);
-    A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(hDecode.pDrvPrivate);
-    if (!dev || !dev->base.pDev1 || !dev->base.pCtx1 || !dec || !pBuffers || BufferCount == 0u)
-        return E_INVALIDARG;
+static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *dec) {
+    if (!dev || !dev->base.pCtx1 || !dec || dec->bsLen == 0u)
+        return S_OK;
     if (dec->hDev == INVALID_HANDLE_VALUE || dec->sessionHandle == 0u)
         return E_FAIL;
 
-    const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *bsDesc = NULL;
-    for (UINT i = 0; i < BufferCount; i++) {
-        if (pBuffers[i].BufferType == D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM &&
-            pBuffers[i].DataSize > 0u) {
-            bsDesc = &pBuffers[i];
+    const size_t numSlices = dec->scLen / sizeof(A740DxvaSliceShort);
+    const A740DxvaSliceShort *slices =
+        (numSlices > 0u && dec->scBuf)
+            ? reinterpret_cast<const A740DxvaSliceShort *>(dec->scBuf)
+            : NULL;
+
+    size_t normNeed = dec->bsLen + 8192u + numSlices * 4u;
+    if (!a740_video_ensure_cap(&dec->normBuf, &dec->normCap, normNeed))
+        return E_OUTOFMEMORY;
+
+    size_t normLen = 0u;
+    switch (dec->codec) {
+        case A740_IRIS_CODEC_H264: {
+            const A740DxvaPicParamsH264 *pp =
+                (dec->ppBuf && dec->ppLen >= sizeof(A740DxvaPicParamsH264))
+                    ? reinterpret_cast<const A740DxvaPicParamsH264 *>(dec->ppBuf)
+                    : NULL;
+            const A740DxvaQmatrixH264 *qm =
+                (dec->qmBuf && dec->qmLen >= sizeof(A740DxvaQmatrixH264))
+                    ? reinterpret_cast<const A740DxvaQmatrixH264 *>(dec->qmBuf)
+                    : NULL;
+            if (pp) {
+                normLen = a740_dxva_synth_h264(
+                    pp, qm, slices, numSlices, dec->bsBuf, dec->bsLen,
+                    dec->desc.SampleWidth, dec->desc.SampleHeight,
+                    dec->normBuf, dec->normCap);
+            } else {
+                normLen = iris_normalize_bitstream(
+                    dec->codec, dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            }
             break;
         }
+        case A740_IRIS_CODEC_HEVC: {
+            const A740DxvaPicParamsHEVC *pp =
+                (dec->ppBuf && dec->ppLen >= sizeof(A740DxvaPicParamsHEVC))
+                    ? reinterpret_cast<const A740DxvaPicParamsHEVC *>(dec->ppBuf)
+                    : NULL;
+            const A740DxvaQmatrixHEVC *qm =
+                (dec->qmBuf && dec->qmLen >= sizeof(A740DxvaQmatrixHEVC))
+                    ? reinterpret_cast<const A740DxvaQmatrixHEVC *>(dec->qmBuf)
+                    : NULL;
+            if (pp) {
+                normLen = a740_dxva_synth_hevc(
+                    pp, qm, slices, numSlices, dec->bsBuf, dec->bsLen,
+                    dec->desc.SampleWidth, dec->desc.SampleHeight,
+                    dec->normBuf, dec->normCap);
+            } else {
+                normLen = iris_normalize_bitstream(
+                    dec->codec, dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            }
+            break;
+        }
+        case A740_IRIS_CODEC_VP9:
+            normLen = a740_dxva_synth_vp9(dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            break;
+        case A740_IRIS_CODEC_AV1: {
+            const A740DxvaPicParamsAV1Head *pp =
+                (dec->ppBuf && dec->ppLen >= sizeof(A740DxvaPicParamsAV1Head))
+                    ? reinterpret_cast<const A740DxvaPicParamsAV1Head *>(dec->ppBuf)
+                    : NULL;
+            normLen = a740_dxva_synth_av1(pp, dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            break;
+        }
+        default:
+            normLen = iris_normalize_bitstream(
+                dec->codec, dec->bsBuf, dec->bsLen, dec->normBuf, dec->normCap);
+            break;
     }
-    if (!bsDesc)
-        return S_OK;
 
-    A740D11Resource *bsRes = cast_res(bsDesc->hResource);
-    if (!bsRes || !bsRes->base.pResource)
-        return E_INVALIDARG;
-
-    if (dec->bsCap < bsDesc->DataSize) {
-        uint8_t *bb = static_cast<uint8_t *>(realloc(dec->bsBuf, bsDesc->DataSize));
-        if (!bb)
-            return E_OUTOFMEMORY;
-        dec->bsBuf = bb;
-        dec->bsCap = bsDesc->DataSize;
-    }
-
-    HRESULT hr = DXVK_ReadBufferBytes(
-        dev->base.pDev1, dev->base.pCtx1, bsRes->base.pResource,
-        bsDesc->DataOffset, bsDesc->DataSize, dec->bsBuf);
-    if (FAILED(hr))
-        return hr;
-
-    size_t normNeed = (size_t)bsDesc->DataSize + 4096u;
-    if (dec->normCap < normNeed) {
-        uint8_t *nb = static_cast<uint8_t *>(realloc(dec->normBuf, normNeed));
-        if (!nb)
-            return E_OUTOFMEMORY;
-        dec->normBuf = nb;
-        dec->normCap = normNeed;
-    }
-    size_t normLen = iris_normalize_bitstream(
-        dec->codec, dec->bsBuf, bsDesc->DataSize, dec->normBuf, dec->normCap);
     if (normLen == 0u)
         return S_OK;
 
@@ -391,13 +485,8 @@ static HRESULT APIENTRY Video_DecoderSubmitBuffers(
         outPixelsCap = 4u * 1024u * 1024u;
     size_t outTotal = sizeof(WIN_IRIS_DECODE_RESP) + outPixelsCap;
     size_t needIo   = inTotal > outTotal ? inTotal : outTotal;
-    if (dec->ioCap < needIo) {
-        uint8_t *ib = static_cast<uint8_t *>(realloc(dec->ioBuf, needIo));
-        if (!ib)
-            return E_OUTOFMEMORY;
-        dec->ioBuf = ib;
-        dec->ioCap = needIo;
-    }
+    if (!a740_video_ensure_cap(&dec->ioBuf, &dec->ioCap, needIo))
+        return E_OUTOFMEMORY;
 
     WIN_IRIS_DECODE_REQ *req = reinterpret_cast<WIN_IRIS_DECODE_REQ *>(dec->ioBuf);
     memset(req, 0, sizeof(*req));
@@ -422,31 +511,129 @@ static HRESULT APIENTRY Video_DecoderSubmitBuffers(
         UINT mips   = dstRes->base.MipLevels ? dstRes->base.MipLevels : 1u;
         UINT subres = D3D11CalcSubresource(dec->activeView->mipSlice, dec->activeView->firstArraySlice, mips);
         const uint8_t *pixels = dec->ioBuf + sizeof(WIN_IRIS_DECODE_RESP);
-        uint32_t stride = resp->out_width  ? resp->out_width  : dec->outStride;
-        uint32_t outH   = resp->out_height ? resp->out_height : dec->outHeight;
         uint32_t texW   = dstRes->base.Width;
         uint32_t texH   = dstRes->base.Height;
-        bool is10       = (resp->bit_depth == 10u || dstRes->base.Format == DXGI_FORMAT_P010);
+        uint32_t outH   = resp->out_height ? resp->out_height : dec->outHeight;
+        bool is10       = (resp->bit_depth == 10u || dstRes->base.Format == DXGI_FORMAT_P010 || dec->is10Bit);
+        uint32_t bppY   = is10 ? 2u : 1u;
+        uint32_t stride = a740_d11_iris_row_bytes(
+            resp->out_width ? resp->out_width : dec->outStride,
+            texW, outH, resp->out_bytes, is10);
 
         /* DXVK UpdateSubresource on multi-plane NV12/P010 expects plane 0 (texH rows)
          * immediately followed by plane 1 (texH/2 rows) with identical SrcRowPitch. */
-        if (outH == texH && (size_t)stride * ((size_t)texH + (size_t)((texH + 1u) / 2u)) <= resp->out_bytes) {
+        if (outH == texH && stride >= texW * bppY &&
+            (size_t)stride * ((size_t)texH + (size_t)((texH + 1u) / 2u)) <= resp->out_bytes) {
             dev->base.pCtx1->UpdateSubresource(dstRes->base.pResource, subres, NULL, pixels, stride, 0);
         } else {
-            uint32_t bppY = is10 ? 2u : 1u;
             size_t packNeed = (size_t)texW * bppY * ((size_t)texH + (size_t)((texH + 1u) / 2u));
-            if (dec->packCap < packNeed) {
-                uint8_t *pb = static_cast<uint8_t *>(realloc(dec->packBuf, packNeed));
-                if (!pb)
-                    return E_OUTOFMEMORY;
-                dec->packBuf = pb;
-                dec->packCap = packNeed;
-            }
+            if (!a740_video_ensure_cap(&dec->packBuf, &dec->packCap, packNeed))
+                return E_OUTOFMEMORY;
             uint32_t packPitch = 0;
             if (a740_d11_pack_planar_yuv(pixels, resp->out_bytes, stride, outH,
                                          texW, texH, is10, dec->packBuf, dec->packCap, &packPitch) > 0u) {
                 dev->base.pCtx1->UpdateSubresource(dstRes->base.pResource, subres, NULL, dec->packBuf, packPitch, 0);
             }
+        }
+    }
+    return S_OK;
+}
+
+static VOID APIENTRY Video_DecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode) {
+    A740D11Device *dev    = cast_dev(hDevice);
+    A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(hDecode.pDrvPrivate);
+    if (dev && dec) {
+        if (dec->bsLen > 0u) {
+            HRESULT hr = a740_video_execute_frame(dev, dec);
+            if (FAILED(hr))
+                tritonSetError(&dev->base, hr);
+        }
+        dec->activeView = NULL;
+        dec->ppLen      = 0u;
+        dec->qmLen      = 0u;
+        dec->scLen      = 0u;
+        dec->bsLen      = 0u;
+    }
+    if (dev && dev->base.pCtx1)
+        dev->base.pCtx1->Flush();
+}
+
+static HRESULT APIENTRY Video_DecoderSubmitBuffers(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    UINT BufferCount, const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *pBuffers)
+{
+    A740D11Device *dev    = cast_dev(hDevice);
+    A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(hDecode.pDrvPrivate);
+    if (!dev || !dev->base.pDev1 || !dev->base.pCtx1 || !dec || !pBuffers || BufferCount == 0u)
+        return E_INVALIDARG;
+    if (dec->hDev == INVALID_HANDLE_VALUE || dec->sessionHandle == 0u)
+        return E_FAIL;
+
+    const size_t baseBsOff = dec->bsLen;
+    for (UINT i = 0; i < BufferCount; i++) {
+        const D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *bd = &pBuffers[i];
+        if (bd->DataSize == 0u)
+            continue;
+        A740D11Resource *res = cast_res(bd->hResource);
+        if (!res || !res->base.pResource)
+            continue;
+
+        switch (bd->BufferType) {
+            case D3D11_1DDI_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS: {
+                if (!a740_video_ensure_cap(&dec->ppBuf, &dec->ppCap, bd->DataSize))
+                    return E_OUTOFMEMORY;
+                HRESULT hr = DXVK_ReadBufferBytes(
+                    dev->base.pDev1, dev->base.pCtx1, res->base.pResource,
+                    bd->DataOffset, bd->DataSize, dec->ppBuf);
+                if (FAILED(hr))
+                    return hr;
+                dec->ppLen = bd->DataSize;
+                break;
+            }
+            case D3D11_1DDI_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX: {
+                if (!a740_video_ensure_cap(&dec->qmBuf, &dec->qmCap, bd->DataSize))
+                    return E_OUTOFMEMORY;
+                HRESULT hr = DXVK_ReadBufferBytes(
+                    dev->base.pDev1, dev->base.pCtx1, res->base.pResource,
+                    bd->DataOffset, bd->DataSize, dec->qmBuf);
+                if (FAILED(hr))
+                    return hr;
+                dec->qmLen = bd->DataSize;
+                break;
+            }
+            case D3D11_1DDI_VIDEO_DECODER_BUFFER_SLICE_CONTROL: {
+                size_t prevScLen = dec->scLen;
+                size_t need = prevScLen + bd->DataSize;
+                if (!a740_video_ensure_cap(&dec->scBuf, &dec->scCap, need))
+                    return E_OUTOFMEMORY;
+                HRESULT hr = DXVK_ReadBufferBytes(
+                    dev->base.pDev1, dev->base.pCtx1, res->base.pResource,
+                    bd->DataOffset, bd->DataSize, dec->scBuf + prevScLen);
+                if (FAILED(hr))
+                    return hr;
+                if (baseBsOff > 0u) {
+                    size_t added = bd->DataSize / sizeof(A740DxvaSliceShort);
+                    A740DxvaSliceShort *sc = reinterpret_cast<A740DxvaSliceShort *>(dec->scBuf + prevScLen);
+                    for (size_t k = 0; k < added; k++)
+                        sc[k].BSNALunitDataLocation += static_cast<uint32_t>(baseBsOff);
+                }
+                dec->scLen = need;
+                break;
+            }
+            case D3D11_1DDI_VIDEO_DECODER_BUFFER_BITSTREAM: {
+                size_t need = dec->bsLen + bd->DataSize;
+                if (!a740_video_ensure_cap(&dec->bsBuf, &dec->bsCap, need))
+                    return E_OUTOFMEMORY;
+                HRESULT hr = DXVK_ReadBufferBytes(
+                    dev->base.pDev1, dev->base.pCtx1, res->base.pResource,
+                    bd->DataOffset, bd->DataSize, dec->bsBuf + dec->bsLen);
+                if (FAILED(hr))
+                    return hr;
+                dec->bsLen = need;
+                break;
+            }
+            default:
+                break;
         }
     }
     return S_OK;
@@ -515,7 +702,9 @@ static HRESULT APIENTRY VP_CreateEnum(
         d.OutputWidth      = pCreate->Desc.OutputWidth;
         d.OutputHeight     = pCreate->Desc.OutputHeight;
         d.Usage            = static_cast<D3D11_VIDEO_USAGE>(pCreate->Desc.Usage);
-        (void)dev->pVideoDev->CreateVideoProcessorEnumerator(&d, &e->dxvkEnum);
+        HRESULT hr = dev->pVideoDev->CreateVideoProcessorEnumerator(&d, &e->dxvkEnum);
+        if (FAILED(hr))
+            return hr;
     }
     return S_OK;
 }
@@ -623,7 +812,10 @@ static HRESULT APIENTRY VP_Create(
     if (e) {
         vp->desc = e->desc;
         if (dev && dev->pVideoDev && e->dxvkEnum) {
-            (void)dev->pVideoDev->CreateVideoProcessor(e->dxvkEnum, pCreate->RateConversionCapsIndex, &vp->dxvkVP);
+            HRESULT hr = dev->pVideoDev->CreateVideoProcessor(
+                e->dxvkEnum, pCreate->RateConversionCapsIndex, &vp->dxvkVP);
+            if (FAILED(hr))
+                return hr;
         }
     }
     return S_OK;
@@ -882,14 +1074,12 @@ static HRESULT APIENTRY VP_Blt(
     if (streams != stackStreams)
         free(streams);
 
-    /* Shared video surfaces (e.g. Media Foundation MF_SA_D3D11_SHARED_WITHOUT_MUTEX)
-     * are immediately opened and sampled by a second D3D11/VkDevice without a
-     * KeyedMutex. Flush DXVK CS + wait on the GPU done fence so cross-device
-     * readers never observe unwritten/stale zero pages on Frame 0 or rapid seeks. */
+    /* Shared video surfaces (e.g. Media Foundation MF_SA_D3D11_SHARED_WITHOUT_MUTEX):
+     * flush DXVK's CS thread into KMD's FIFO RING[2] without stalling the producer
+     * CPU thread so cross-device readers serialize on the GPU FIFO cleanly. */
     if (SUCCEEDED(hr) && outV->pRes && outV->pRes->base.IsShared) {
         if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(dev->base.pDev1)) && dev->base.pCtx1)
             dev->base.pCtx1->Flush();
-        (void)a740_sync_gpu_done(dev);
     }
     return hr;
 }
@@ -1244,10 +1434,15 @@ static VOID APIENTRY VP20_SetOutputColorSpace1(
 {
     A740D11Device *dev = cast_dev(d);
     A740VideoProcessor *vp = static_cast<A740VideoProcessor *>(h.pDrvPrivate);
-    if (dev && dev->pVideoCtx && vp && vp->dxvkVP) {
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE vcs;
-        a740_d3dddi_colorspace_to_vp_cs(cs, &vcs);
-        dev->pVideoCtx->VideoProcessorSetOutputColorSpace(vp->dxvkVP, &vcs);
+    if (dev && vp && vp->dxvkVP) {
+        if (dev->pVideoCtx1) {
+            dev->pVideoCtx1->VideoProcessorSetOutputColorSpace1(
+                vp->dxvkVP, static_cast<DXGI_COLOR_SPACE_TYPE>(cs));
+        } else if (dev->pVideoCtx) {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE vcs;
+            a740_d3dddi_colorspace_to_vp_cs(cs, &vcs);
+            dev->pVideoCtx->VideoProcessorSetOutputColorSpace(vp->dxvkVP, &vcs);
+        }
     }
 }
 
@@ -1256,10 +1451,15 @@ static VOID APIENTRY VP20_SetStreamColorSpace1(
 {
     A740D11Device *dev = cast_dev(d);
     A740VideoProcessor *vp = static_cast<A740VideoProcessor *>(h.pDrvPrivate);
-    if (dev && dev->pVideoCtx && vp && vp->dxvkVP) {
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE vcs;
-        a740_d3dddi_colorspace_to_vp_cs(cs, &vcs);
-        dev->pVideoCtx->VideoProcessorSetStreamColorSpace(vp->dxvkVP, s, &vcs);
+    if (dev && vp && vp->dxvkVP) {
+        if (dev->pVideoCtx1) {
+            dev->pVideoCtx1->VideoProcessorSetStreamColorSpace1(
+                vp->dxvkVP, s, static_cast<DXGI_COLOR_SPACE_TYPE>(cs));
+        } else if (dev->pVideoCtx) {
+            D3D11_VIDEO_PROCESSOR_COLOR_SPACE vcs;
+            a740_d3dddi_colorspace_to_vp_cs(cs, &vcs);
+            dev->pVideoCtx->VideoProcessorSetStreamColorSpace(vp->dxvkVP, s, &vcs);
+        }
     }
 }
 

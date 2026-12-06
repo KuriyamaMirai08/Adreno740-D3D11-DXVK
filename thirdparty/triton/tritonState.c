@@ -509,9 +509,8 @@ tritonCreateElementLayout(D3D10DDI_HDEVICE hDevice,
     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
     if (!e) return;
     e->NumElements     = pArgs->NumElements;
-    e->pLayout         = NULL;
-    e->LayoutVsCookie  = 0;
-    e->pReconVS        = NULL;
+    e->cacheCount      = 0;
+    ZeroMemory(e->cache, sizeof(e->cache));
     /* The runtime may free pArgs->pVertexElements after this returns. */
     const SIZE_T cb = pArgs->NumElements * sizeof(D3D10DDIARG_INPUT_ELEMENT_DESC);
     e->pElements = (D3D10DDIARG_INPUT_ELEMENT_DESC *)(
@@ -535,12 +534,22 @@ tritonDestroyElementLayout(D3D10DDI_HDEVICE hDevice, D3D10DDI_HELEMENTLAYOUT hLa
     PTRITON_ELEMENTLAYOUT e  = (PTRITON_ELEMENTLAYOUT)(hLayout.pDrvPrivate);
     if (!e) return;
     if (pD && pD->pCurrentLayout == e) pD->pCurrentLayout = NULL;
-    if (pD && e->pReconVS && pD->pBoundReconVS == e->pReconVS) tritonUnbindReconVs(pD);
-    if (e->pLayout)   { ID3D11InputLayout_Release(e->pLayout); e->pLayout = NULL; }
-    if (e->pReconVS)  { ID3D11VertexShader_Release(e->pReconVS); e->pReconVS = NULL; }
+    for (UINT i = 0; i < e->cacheCount; ++i) {
+        if (pD && e->cache[i].pReconVS && pD->pBoundReconVS == e->cache[i].pReconVS)
+            tritonUnbindReconVs(pD);
+        if (e->cache[i].pLayout) {
+            ID3D11InputLayout_Release(e->cache[i].pLayout);
+            e->cache[i].pLayout = NULL;
+        }
+        if (e->cache[i].pReconVS) {
+            ID3D11VertexShader_Release(e->cache[i].pReconVS);
+            e->cache[i].pReconVS = NULL;
+        }
+        e->cache[i].vsCookie = 0;
+    }
+    e->cacheCount = 0;
     if (e->pElements) { HeapFree(GetProcessHeap(), 0, e->pElements); e->pElements = NULL; }
-    e->NumElements      = 0;
-    e->LayoutVsCookie   = 0;
+    e->NumElements = 0;
 }
 
 void APIENTRY
