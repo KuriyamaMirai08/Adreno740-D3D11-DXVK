@@ -116,6 +116,12 @@ HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
         return FAILED(hr) ? hr : E_NOINTERFACE;
 
     interop_device->FlushRenderingCommands();
+    /* Wait ONLY for DxvkSubmissionQueue's CPU-side vkQueueSubmit() to enter KMD
+     * (~0.05 ms, does NOT wait for GPU execution), guaranteeing KMD Bo->LastFence
+     * and HwAsLastFence are stamped before pfnPresentCb() without stalling CPU/GPU
+     * pipelining (keeps full run_ahead = chain_len - 1 at 120 FPS). */
+    interop_device->LockSubmissionQueue();
+    interop_device->ReleaseSubmissionQueue();
     interop_device->Release();
     return S_OK;
 }
