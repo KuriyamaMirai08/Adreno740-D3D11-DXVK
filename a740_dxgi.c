@@ -102,9 +102,9 @@ HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead) {
 
     UINT64 sig_val = ++device->base.presentFenceValue;
     HRESULT hr = ID3D11DeviceContext4_Signal(device->base.pCtx4, device->base.pPresentFence, sig_val);
-    if (run_ahead > 0u && device->base.pDev1) {
-        /* Push DXVK's CS queue all the way into KMD RING[2] FIFO so Bo->LastFence is
-         * stamped BEFORE pfnPresentCb hands the buffer to DWM or EngThread::Blt(). */
+    if (device->base.pDev1) {
+        /* Always drain DXVK's CS queue immediately into the submission queue so
+         * the GPU fence signals with minimum latency before pfnPresentCb(). */
         if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1)))
             ID3D11DeviceContext1_Flush(device->base.pCtx1);
     } else {
@@ -199,21 +199,14 @@ HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs) {
 
     InterlockedIncrement(&device->base.presentInFlight);
 
-    /* Bounded CPU/GPU run-ahead pacing:
-     * - Multi-buffer FLIP/primary chains: run ahead up to min(chainLen - 1, TRITON_PRESENT_MAX_AHEAD - 1)
-     *   (KMD DispScanoutWork / RING[2] FIFO wait on Bo->LastFence, so never scans out an unfinished frame).
-     * - Legacy BitBlt DISCARD/SEQUENTIAL (!IsPresentable): run ahead 1 frame (KMD EngThread::Blt waits
-     *   on HwWaitFenceEx(Bo->LastFence) before reading pixels, letting CPU record frame N+1 while GPU
-     *   finishes frame N). */
+    /* Synchronize GPU completion before handing the presented surface to dxgkrnl/DWM:
+     * DXVK submits vkQueueSubmit asynchronously on DxvkSubmissionQueue, so
+     * FlushRenderingCommands() only drains the CS thread and does NOT guarantee KMD
+     * Bo->LastFence is stamped before pfnPresentCb() triggers MPO3/DPU9 flip or
+     * cross-process DWM sampling. Waiting on sig_val (run_ahead = 0) closes the
+     * async submit race completely (eliminating Task View / blur / flip flicker). */
     UINT run_ahead = 0u;
     UINT chain_len = device->base.lastFlipChainLength;
-    if (chain_len >= 2u) {
-        run_ahead = chain_len - 1u;
-        if (run_ahead > TRITON_PRESENT_MAX_AHEAD - 1u)
-            run_ahead = TRITON_PRESENT_MAX_AHEAD - 1u;
-    } else if (!src->base.IsPresentable) {
-        run_ahead = 1u;
-    }
     if (run_ahead != device->base.lastPaceDepthLogged) {
         device->base.lastPaceDepthLogged = run_ahead;
         A740_INFO("Present pacing depth=%u (chain=%u prim=%d)",
