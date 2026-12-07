@@ -100,6 +100,13 @@ typedef struct A740D11Device {
     A740D11RetiredVk        *retired_tail;
     UINT                     retired_count;
 
+    /* Track distinct primary allocations presented on this device so multi-buffer
+     * flip chains that alternate primary handles directly (e.g. DWM's 3-buffer
+     * Present1/PresentMPO chain without RotateResourceIdentities) still enable
+     * bounded CPU/GPU run-ahead pacing instead of stalling to idle every frame. */
+    D3DKMT_HANDLE            recent_primary_allocs[4];
+    UINT                     recent_primary_count;
+
     /* WDDM 2.0+ paging queue sync object for MakeResident E_PENDING waits */
     D3DKMT_HANDLE            hPagingSyncObj;
 

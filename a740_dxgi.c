@@ -203,13 +203,33 @@ static HRESULT a740_dxgi_present_common(
     InterlockedIncrement(&device->base.presentInFlight);
 
     /* Bounded CPU/GPU run-ahead pacing:
-     * - Multi-buffer FLIP/primary chains: run ahead up to min(chainLen - 1, TRITON_PRESENT_MAX_AHEAD - 1)
-     *   (KMD DispScanoutWork / RING[2] FIFO wait on Bo->LastFence, so never scans out an unfinished frame).
+     * - Multi-buffer FLIP/primary chains (detected via RotateResourceIdentities OR distinct
+     *   primary allocations rotated directly via Present1/PresentMPO, such as DWM's 3-buffer
+     *   swapchain): run ahead up to min(chainLen - 1, TRITON_PRESENT_MAX_AHEAD - 1)
+     *   (KMD DispScanoutWork / ring FIFO wait on Bo->LastFence, so never scans out an unfinished frame).
      * - Legacy BitBlt DISCARD/SEQUENTIAL (!IsPresentable): run ahead 1 frame (KMD EngThread::Blt waits
      *   on HwWaitFenceEx(Bo->LastFence) before reading pixels, letting CPU record frame N+1 while GPU
      *   finishes frame N). */
     UINT run_ahead = 0u;
     UINT chain_len = device->base.lastFlipChainLength;
+    if (src->base.IsPresentable && src->base.hKMAllocation != 0u) {
+        if (device->base.presentLockInit)
+            EnterCriticalSection(&device->base.presentLock);
+        BOOL seen = FALSE;
+        for (UINT i = 0u; i < device->recent_primary_count; i++) {
+            if (device->recent_primary_allocs[i] == src->base.hKMAllocation) {
+                seen = TRUE;
+                break;
+            }
+        }
+        if (!seen && device->recent_primary_count < 4u) {
+            device->recent_primary_allocs[device->recent_primary_count++] = src->base.hKMAllocation;
+        }
+        if (device->recent_primary_count > chain_len)
+            chain_len = device->recent_primary_count;
+        if (device->base.presentLockInit)
+            LeaveCriticalSection(&device->base.presentLock);
+    }
     if (chain_len >= 2u) {
         run_ahead = chain_len - 1u;
         if (run_ahead > TRITON_PRESENT_MAX_AHEAD - 1u)
@@ -645,8 +665,9 @@ HRESULT APIENTRY a740_dxgi_blt1(DXGI_DDI_ARG_BLT1 *pArgs) {
 
     HRESULT hr = S_OK;
     if (pArgs->Flags.Present) {
-        /* Explicit Blt-Present: wait for GPU completion before returning to KMD/GDI scanout. */
-        hr = a740_sync_gpu_done(device);
+        /* Redirected/shared BitBlt present relies on KMD Bo->LastFence ordering (run_ahead=1);
+         * direct primary Blt-Present drains before returning to GDI scanout. */
+        hr = dst->base.IsPresentable ? a740_sync_gpu_done(device) : a740_sync_gpu_paced(device, 1u);
     } else if (dst->base.IsShared) {
         /* Non-Present shared Blt: submit into KMD RING[2] FIFO (stamps Bo->LastFence)
          * without stalling the producer CPU thread. */
