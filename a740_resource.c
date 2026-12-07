@@ -656,6 +656,10 @@ VOID APIENTRY a740_create_resource(
             return;
         }
 
+        if (is_primary) {
+            ta.reserved[1] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
+            ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+        }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
         if (!use_linear && (bind & D3D11_BIND_UNORDERED_ACCESS))
@@ -665,6 +669,8 @@ VOID APIENTRY a740_create_resource(
         ai.pPrivateDriverData    = &ta;
         ai.PrivateDriverDataSize = sizeof(ta);
         ai.Flags.Primary         = is_primary ? 1u : 0u;
+        if (is_primary)
+            ai.VidPnSourceId     = pArgs->pPrimaryDesc->VidPnSourceId;
 
         D3DDDICB_ALLOCATE allocate = {0};
         allocate.hResource        = hRTResource.handle;
