@@ -156,6 +156,17 @@ static void test_optimal_shared_tiling_and_storage_bit(void) {
     uint32_t m = 0, a = 0, s = 0;
     a740_d11_alloc_unpack_dims(&ta, &m, &a, &s);
     CHECK(m == 1u && a == 1u && s == 1u);
+
+    /* Primary 120Hz swapchain refresh rate in reserved[2..3] MUST NOT clobber reserved[1] DXGI_FORMAT */
+    struct topazgpu_alloc prim;
+    CHECK(a740_d11_pack_alloc(
+        &prim, 3048u, 2032u, 12288u, A740_DXGI_FORMAT_R8G8B8A8_UNORM,
+        77u, 0u, 12288u * 2032u, 0u, 0u, 1u, 1u, 1u, true, 0u, false));
+    prim.reserved[2] = 120u;
+    prim.reserved[3] = 1u;
+    CHECK(a740_d11_dxgi_from_alloc(&prim) == A740_DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(prim.reserved[1] == A740_DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(prim.reserved[2] == 120u && prim.reserved[3] == 1u);
     g_tests_run++;
 }
 

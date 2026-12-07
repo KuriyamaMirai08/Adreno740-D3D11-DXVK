@@ -682,9 +682,12 @@ VOID APIENTRY a740_create_resource(
             return;
         }
 
-        if (is_primary) {
-            ta.reserved[1] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
-            ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+        if (is_primary && !a740_d11_is_planar_yuv((uint32_t)desc.Format)) {
+            /* Keep reserved[1] strictly for DXGI_FORMAT (cross-process OpenResource ABI
+             * shared with DWM and D3D12 UMD); store primary refresh rate in reserved[2..3]
+             * which are unused for single-plane RGB primaries. */
+            ta.reserved[2] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
+            ta.reserved[3] = pArgs->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
         }
         if (bind_present && !is_primary)
             ta.flags |= TOPAZGPU_ALLOC_F_PRESENT;
