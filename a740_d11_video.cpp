@@ -133,12 +133,17 @@ static bool a740_video_decode_enabled(void) {
     static int s_cached = -1;
     if (s_cached < 0) {
         char buf[16];
-        /* Enabled by default: DXVA PicParams + Qmatrix + SliceControl -> Annex-B
-         * (H.264/HEVC) and OBU/frame (AV1/VP9) synthesis produces standards-compliant
-         * bitstreams for \\.\QcomIris. Set ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE=0
-         * to explicitly force software decode fallback. */
+        /* Default OFF (opt-in via ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE=1):
+         * SM8550 Iris v3 (vpu30_4v.mbn) is a STATEFUL display-order HFI VPU that
+         * buffers 2-4 B-frames internally, whereas DXVA2/D3D11VA is a STATELESS
+         * decode-order per-DPB-slice API (BeginFrame(ArraySlice)). Writing Iris's
+         * reordered output into the caller's decode-order ArraySlice puts B/P
+         * frames into the wrong DPB slots and causes back-and-forth playback
+         * jitter on B-frame H.264/HEVC streams. Hardware decode is properly
+         * exposed via the stateful Media Foundation MFT (WinQcomIrisMft.dll),
+         * while DXVK GPU ID3D11VideoProcessor remains enabled for GPU YUV->RGB. */
         DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE", buf, sizeof(buf));
-        s_cached = (n > 0 && buf[0] == '0') ? 0 : 1;
+        s_cached = (n > 0 && buf[0] == '1') ? 1 : 0;
     }
     return s_cached != 0;
 }
@@ -207,6 +212,7 @@ static VOID APIENTRY Video_GetDecoderConfigCount(
     if (!pCount)
         return;
     if (!pDesc ||
+        !a740_video_decode_enabled() ||
         !a740_d11_video_format_supported(&pDesc->Guid, (uint32_t)pDesc->OutputFormat) ||
         pDesc->SampleWidth < 64u || pDesc->SampleHeight < 64u ||
         pDesc->SampleWidth > 4096u || pDesc->SampleHeight > 2304u) {
@@ -324,7 +330,8 @@ static HRESULT APIENTRY Video_CreateDecoder(
         return E_INVALIDARG;
 
     uint32_t codec = 0;
-    if (!a740_d11_video_profile_to_codec(&pCreate->Desc.Guid, &codec, NULL) ||
+    if (!a740_video_decode_enabled() ||
+        !a740_d11_video_profile_to_codec(&pCreate->Desc.Guid, &codec, NULL) ||
         !a740_d11_video_format_supported(&pCreate->Desc.Guid, (uint32_t)pCreate->Desc.OutputFormat)) {
         return E_INVALIDARG;
     }
