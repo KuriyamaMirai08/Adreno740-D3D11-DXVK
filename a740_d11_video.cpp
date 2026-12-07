@@ -1969,6 +1969,35 @@ static void a740_d3dddi_colorspace_to_vp_cs(
             out->Nominal_Range = 2; /* 0-255 */
             break;
     }
+    /* Encode exact D3DDDI_COLOR_SPACE_TYPE (== DXGI_COLOR_SPACE_TYPE) in
+     * Reserved[25:0] (magic 0xA740 in bits [25:10], cs in bits [9:0]) so
+     * DXVK's VideoProcessor blit selects exact BT.601/709/2020 matrices,
+     * 8/10-bit Studio/Full range, and PQ/HLG HDR->SDR or scRGB conversion. */
+    out->Reserved = (0xA740u << 10) | (static_cast<UINT>(cs) & 0x3FFu);
+}
+
+static bool a740_cs_is_pq(D3DDDI_COLOR_SPACE_TYPE cs)
+{
+    switch (cs) {
+        case D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+        case D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool a740_cs_is_hlg(D3DDDI_COLOR_SPACE_TYPE cs)
+{
+    switch (cs) {
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static HRESULT APIENTRY CP20_GetDataForNewHardwareKey(
@@ -2071,9 +2100,24 @@ static VOID APIENTRY VP20_CheckFormatConversion(
     UINT inFlags = 0, outFlags = 0;
     VP_CheckFormat(hDevice, hEnum, pConv->InputFormat, &inFlags);
     VP_CheckFormat(hDevice, hEnum, pConv->OutputFormat, &outFlags);
-    pConv->Supported = ((inFlags & D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) &&
-                        (outFlags & D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
-                           ? TRUE : FALSE;
+    bool fmtOk = (inFlags & D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) &&
+                 (outFlags & D3D11_1DDI_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT);
+    if (!fmtOk) {
+        pConv->Supported = FALSE;
+        return;
+    }
+    /* Reject unsupported SDR/other -> PQ or HLG output encoding (no PQ/HLG OETF);
+     * HDR10 PQ / HLG -> SDR BT.709 (tone-mapped), HDR -> scRGB G10, HDR passthrough
+     * (PQ->PQ / HLG->HLG), BT.2020 SDR -> BT.709 SDR, and SDR -> SDR are supported. */
+    const bool inPQ   = a740_cs_is_pq(pConv->InputColorSpace);
+    const bool outPQ  = a740_cs_is_pq(pConv->OutputColorSpace);
+    const bool inHLG  = a740_cs_is_hlg(pConv->InputColorSpace);
+    const bool outHLG = a740_cs_is_hlg(pConv->OutputColorSpace);
+    if ((outPQ && !inPQ) || (outHLG && !inHLG)) {
+        pConv->Supported = FALSE;
+        return;
+    }
+    pConv->Supported = TRUE;
 }
 
 static HRESULT APIENTRY Video20_EnableDownsampling(

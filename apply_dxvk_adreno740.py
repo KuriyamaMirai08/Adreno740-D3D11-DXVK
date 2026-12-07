@@ -874,6 +874,394 @@ def main() -> None:
         "dxvk_cs.cpp: mark device lost and wake sync waiters on CS thread exception",
     )
 
+    # 9. Full video color-space accuracy & HDR10 PQ / HLG -> SDR tone-mapping in
+    #    DXVK D3D11VideoContext + d3d11_video_blit_frag.frag:
+    #    - Fix Nominal_Range bug (0=UNDEFINED & 1=16-235 are Studio, 2=0-255 is Full)
+    #    - Add ITU-R BT.2020 YCbCr matrix & exact 8-bit/10-bit Studio CbCr scaling (255/224, 65535/57344)
+    #    - Decode 0xA740-tagged DXGI_COLOR_SPACE_TYPE from Reserved[25:0] (VP20_Set*ColorSpace1)
+    #    - Perform ST.2084 PQ / HLG EOTF -> BT.2020-to-BT.709 gamut -> C1 knee HDR->SDR tone-mapping
+    #      + sRGB OETF (or linear scRGB G10 output) in d3d11_video_blit_frag.frag.
+    replace_once(
+        root / "src/d3d11/d3d11_video.h",
+        "    struct alignas(16) UboData {\n"
+        "      float colorMatrix[3][4];\n"
+        "      float coordMatrix[3][2];\n"
+        "      VkRect2D srcRect;\n"
+        "      float yMin, yMax;\n"
+        "      VkBool32 isPlanar;\n"
+        "      ExportMode exportMode;\n"
+        "    };\n",
+        "    struct alignas(16) UboData {\n"
+        "      float colorMatrix[3][4];\n"
+        "      float coordMatrix[3][2];\n"
+        "      VkRect2D srcRect;\n"
+        "      float yMin, yMax;\n"
+        "      VkBool32 isPlanar;\n"
+        "      ExportMode exportMode;\n"
+        "      uint32_t transferMode;\n"
+        "      uint32_t gamutMode;\n"
+        "    };\n",
+        "d3d11_video.h: add transferMode and gamutMode to VideoProcessor UboData",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_video.h",
+        "    void ApplyYCbCrMatrix(float pColorMatrix[3][4], bool UseBt709);\n"
+        "\n"
+        "    void BindOutputView(\n"
+        "            Rc<DxvkImageView>               View,\n"
+        "            Rc<DxvkImageView>               FirstView);\n"
+        "\n"
+        "    void BlitStream(\n"
+        "      const D3D11VideoProcessorStreamState* pStreamState,\n"
+        "      const D3D11_VIDEO_PROCESSOR_STREAM*   pStream);\n",
+        "    void ApplyYCbCrMatrix(float pColorMatrix[3][4], uint32_t Matrix, bool StudioRange, bool Is10Bit, bool IsPlanar);\n"
+        "\n"
+        "    void BindOutputView(\n"
+        "            Rc<DxvkImageView>               View,\n"
+        "            Rc<DxvkImageView>               FirstView);\n"
+        "\n"
+        "    void BlitStream(\n"
+        "      const D3D11VideoProcessorState*       pOutputState,\n"
+        "      const D3D11VideoProcessorStreamState* pStreamState,\n"
+        "      const D3D11_VIDEO_PROCESSOR_STREAM*   pStream);\n",
+        "d3d11_video.h: extend ApplyYCbCrMatrix & BlitStream for BT.2020/Studio/HDR",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_video.cpp",
+        "        BlitStream(streamState, &pStreams[i]);\n",
+        "        BlitStream(videoProcessor->GetState(), streamState, &pStreams[i]);\n",
+        "d3d11_video.cpp: pass output color-space state into BlitStream",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_video.cpp",
+        "  void D3D11VideoContext::ApplyYCbCrMatrix(float pColorMatrix[3][4], bool UseBt709) {\n"
+        "    static const float pretransform[3][4] = {\n"
+        "      { 0.0f, 1.0f, 0.0f,  0.0f },\n"
+        "      { 0.0f, 0.0f, 1.0f, -0.5f },\n"
+        "      { 1.0f, 0.0f, 0.0f, -0.5f },\n"
+        "    };\n"
+        "\n"
+        "    static const float bt601[3][4] = {\n"
+        "      { 1.0f,  0.000000f,  1.402000f, 0.0f },\n"
+        "      { 1.0f, -0.344136f, -0.714136f, 0.0f },\n"
+        "      { 1.0f,  1.772000f,  0.000000f, 0.0f },\n"
+        "    };\n"
+        "\n"
+        "    static const float bt709[3][4] = {\n"
+        "      { 1.0f,  0.000000f,  1.574800f, 0.0f },\n"
+        "      { 1.0f, -0.187324f, -0.468124f, 0.0f },\n"
+        "      { 1.0f,  1.855600f,  0.000000f, 0.0f },\n"
+        "    };\n"
+        "\n"
+        "    ApplyColorMatrix(pColorMatrix, pretransform);\n"
+        "    ApplyColorMatrix(pColorMatrix, UseBt709 ? bt709 : bt601);\n"
+        "  }\n",
+        "  void D3D11VideoContext::ApplyYCbCrMatrix(float pColorMatrix[3][4], uint32_t Matrix, bool StudioRange, bool Is10Bit, bool IsPlanar) {\n"
+        "    const float yMin   = StudioRange ? (Is10Bit ? (4096.0f / 65535.0f) : (16.0f / 255.0f)) : 0.0f;\n"
+        "    const float yMax   = StudioRange ? (Is10Bit ? (60160.0f / 65535.0f) : (235.0f / 255.0f))\n"
+        "                                     : (Is10Bit ? (65472.0f / 65535.0f) : 1.0f);\n"
+        "    const float yScale = IsPlanar ? 1.0f : (1.0f / (yMax - yMin));\n"
+        "    const float yOff   = IsPlanar ? 0.0f : (-yMin * yScale);\n"
+        "    const float cMid   = Is10Bit ? (32768.0f / 65535.0f) : (128.0f / 255.0f);\n"
+        "    const float cScale = StudioRange ? (Is10Bit ? (65535.0f / 57344.0f) : (255.0f / 224.0f))\n"
+        "                                     : (Is10Bit ? (65535.0f / 65472.0f) : 1.0f);\n"
+        "\n"
+        "    const float pretransform[3][4] = {\n"
+        "      { 0.0f,   yScale, 0.0f,   yOff          },\n"
+        "      { 0.0f,   0.0f,   cScale, -cMid * cScale },\n"
+        "      { cScale, 0.0f,   0.0f,   -cMid * cScale },\n"
+        "    };\n"
+        "\n"
+        "    static const float bt601[3][4] = {\n"
+        "      { 1.0f,  0.000000f,  1.402000f, 0.0f },\n"
+        "      { 1.0f, -0.344136f, -0.714136f, 0.0f },\n"
+        "      { 1.0f,  1.772000f,  0.000000f, 0.0f },\n"
+        "    };\n"
+        "\n"
+        "    static const float bt709[3][4] = {\n"
+        "      { 1.0f,  0.000000f,  1.574800f, 0.0f },\n"
+        "      { 1.0f, -0.187324f, -0.468124f, 0.0f },\n"
+        "      { 1.0f,  1.855600f,  0.000000f, 0.0f },\n"
+        "    };\n"
+        "\n"
+        "    static const float bt2020[3][4] = {\n"
+        "      { 1.0f,  0.000000f,  1.474600f, 0.0f },\n"
+        "      { 1.0f, -0.164553f, -0.571353f, 0.0f },\n"
+        "      { 1.0f,  1.881400f,  0.000000f, 0.0f },\n"
+        "    };\n"
+        "\n"
+        "    ApplyColorMatrix(pColorMatrix, pretransform);\n"
+        "    ApplyColorMatrix(pColorMatrix, Matrix == 2u ? bt2020 : (Matrix == 1u ? bt709 : bt601));\n"
+        "  }\n",
+        "d3d11_video.cpp: add BT.2020 matrix and exact 8/10-bit Studio/Full CbCr scaling",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_video.cpp",
+        "  void D3D11VideoContext::BlitStream(\n"
+        "    const D3D11VideoProcessorStreamState* pStreamState,\n"
+        "    const D3D11_VIDEO_PROCESSOR_STREAM*   pStream) {\n",
+        "  void D3D11VideoContext::BlitStream(\n"
+        "    const D3D11VideoProcessorState*       pOutputState,\n"
+        "    const D3D11VideoProcessorStreamState* pStreamState,\n"
+        "    const D3D11_VIDEO_PROCESSOR_STREAM*   pStream) {\n",
+        "d3d11_video.cpp: accept pOutputState in BlitStream",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_video.cpp",
+        "    m_ctx->EmitCs([this,\n"
+        "      cStreamState  = *pStreamState,\n",
+        "    m_ctx->EmitCs([this,\n"
+        "      cOutputState  = *pOutputState,\n"
+        "      cStreamState  = *pStreamState,\n",
+        "d3d11_video.cpp: capture cOutputState in BlitStream CS lambda",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_video.cpp",
+        "      if (cSrcIsYCbCr && !cDstIsYCbCr)\n"
+        "        ApplyYCbCrMatrix(uboData.colorMatrix, cStreamState.colorSpace.YCbCr_Matrix);\n"
+        "\n"
+        "      if (cStreamState.colorSpace.Nominal_Range) {\n"
+        "        uboData.yMin = 0.0627451f;\n"
+        "        uboData.yMax = 0.9215686f;\n"
+        "      }\n",
+        "      const bool is10Bit = (cImage->info().format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);\n"
+        "      const bool hasInCs  = ((cStreamState.colorSpace.Reserved >> 10) == 0xA740u);\n"
+        "      const bool hasOutCs = ((cOutputState.outputColorSpace.Reserved >> 10) == 0xA740u);\n"
+        "      const uint32_t inCs  = hasInCs  ? (cStreamState.colorSpace.Reserved & 0x3FFu) : 0xFFFFFFFFu;\n"
+        "      const uint32_t outCs = hasOutCs ? (cOutputState.outputColorSpace.Reserved & 0x3FFu) : 0x00u;\n"
+        "\n"
+        "      /* Nominal_Range: 0=UNDEFINED (default Studio for YCbCr), 1=16_235 (Studio), 2=0_255 (Full) */\n"
+        "      bool studioRange = cSrcIsYCbCr\n"
+        "        ? (cStreamState.colorSpace.Nominal_Range != 2u)\n"
+        "        : (cStreamState.colorSpace.RGB_Range != 0u);\n"
+        "      uint32_t yuvMatrix = cStreamState.colorSpace.YCbCr_Matrix ? 1u : 0u;\n"
+        "      uint32_t inTransfer = 0u;  /* 0=SDR(G22/G24), 1=PQ(G2084), 2=HLG, 3=scRGB(G10) */\n"
+        "      bool inBt2020 = false;\n"
+        "      if (hasInCs) {\n"
+        "        switch (inCs) {\n"
+        "          case 0x01u: inTransfer = 3u; studioRange = false; break;\n"
+        "          case 0x02u: case 0x14u: studioRange = true; break;\n"
+        "          case 0x03u: case 0x15u: studioRange = true; inBt2020 = true; break;\n"
+        "          case 0x05u: case 0x07u: studioRange = false; yuvMatrix = 0u; break;\n"
+        "          case 0x06u: studioRange = true; yuvMatrix = 0u; break;\n"
+        "          case 0x08u: case 0x16u: studioRange = true; yuvMatrix = 1u; break;\n"
+        "          case 0x09u: studioRange = false; yuvMatrix = 1u; break;\n"
+        "          case 0x0au: case 0x0fu: case 0x17u: case 0x18u:\n"
+        "            studioRange = true; yuvMatrix = 2u; inBt2020 = true; break;\n"
+        "          case 0x0bu:\n"
+        "            studioRange = false; yuvMatrix = 2u; inBt2020 = true; break;\n"
+        "          case 0x0cu:\n"
+        "            studioRange = false; inTransfer = 1u; inBt2020 = true; break;\n"
+        "          case 0x0du: case 0x10u:\n"
+        "            studioRange = true; yuvMatrix = 2u; inTransfer = 1u; inBt2020 = true; break;\n"
+        "          case 0x0eu:\n"
+        "            studioRange = true; inTransfer = 1u; inBt2020 = true; break;\n"
+        "          case 0x11u:\n"
+        "            studioRange = false; inBt2020 = true; break;\n"
+        "          case 0x12u:\n"
+        "            studioRange = true; yuvMatrix = 2u; inTransfer = 2u; inBt2020 = true; break;\n"
+        "          case 0x13u:\n"
+        "            studioRange = false; yuvMatrix = 2u; inTransfer = 2u; inBt2020 = true; break;\n"
+        "          default: break;\n"
+        "        }\n"
+        "      }\n"
+        "\n"
+        "      uint32_t outTransfer = 0u; /* 0=SDR(G22/G24), 1=PQ(G2084), 2=HLG, 3=scRGB(G10) */\n"
+        "      bool outBt2020 = false;\n"
+        "      bool outStudioRgb = (!hasOutCs) ? (cOutputState.outputColorSpace.RGB_Range != 0u) : false;\n"
+        "      if (hasOutCs) {\n"
+        "        switch (outCs) {\n"
+        "          case 0x01u: outTransfer = 3u; break;\n"
+        "          case 0x02u: case 0x14u: outStudioRgb = true; break;\n"
+        "          case 0x03u: case 0x15u: outStudioRgb = true; outBt2020 = true; break;\n"
+        "          case 0x0au: case 0x0bu: case 0x0fu: case 0x11u: case 0x17u: case 0x18u:\n"
+        "            outBt2020 = true; break;\n"
+        "          case 0x0cu: case 0x0du: case 0x10u:\n"
+        "            outTransfer = 1u; outBt2020 = true; break;\n"
+        "          case 0x0eu:\n"
+        "            outTransfer = 1u; outBt2020 = true; outStudioRgb = true; break;\n"
+        "          case 0x12u: case 0x13u:\n"
+        "            outTransfer = 2u; outBt2020 = true; break;\n"
+        "          default: break;\n"
+        "        }\n"
+        "      }\n"
+        "\n"
+        "      if (cSrcIsYCbCr && !cDstIsYCbCr) {\n"
+        "        ApplyYCbCrMatrix(uboData.colorMatrix, yuvMatrix, studioRange, is10Bit, uboData.isPlanar);\n"
+        "        if (studioRange) {\n"
+        "          uboData.yMin = is10Bit ? (4096.0f / 65535.0f) : (16.0f / 255.0f);\n"
+        "          uboData.yMax = is10Bit ? (60160.0f / 65535.0f) : (235.0f / 255.0f);\n"
+        "        } else if (is10Bit) {\n"
+        "          uboData.yMin = 0.0f;\n"
+        "          uboData.yMax = 65472.0f / 65535.0f;\n"
+        "        }\n"
+        "      } else if (!cSrcIsYCbCr && !cDstIsYCbCr && studioRange && !outStudioRgb) {\n"
+        "        const float s = 255.0f / 219.0f;\n"
+        "        const float o = -16.0f / 219.0f;\n"
+        "        const float rgbExpand[3][4] = {\n"
+        "          { s, 0.0f, 0.0f, o },\n"
+        "          { 0.0f, s, 0.0f, o },\n"
+        "          { 0.0f, 0.0f, s, o },\n"
+        "        };\n"
+        "        ApplyColorMatrix(uboData.colorMatrix, rgbExpand);\n"
+        "      }\n"
+        "\n"
+        "      uboData.transferMode = 0u;\n"
+        "      uboData.gamutMode    = 0u;\n"
+        "      if (!cDstIsYCbCr) {\n"
+        "        if (inBt2020 && !outBt2020)\n"
+        "          uboData.gamutMode = 1u;\n"
+        "        if (inTransfer == 1u && outTransfer == 0u)\n"
+        "          uboData.transferMode = 1u;       /* PQ -> SDR */\n"
+        "        else if (inTransfer == 2u && outTransfer == 0u)\n"
+        "          uboData.transferMode = 2u;       /* HLG -> SDR */\n"
+        "        else if (inTransfer == 1u && outTransfer == 3u)\n"
+        "          uboData.transferMode = 3u;       /* PQ -> linear scRGB */\n"
+        "        else if (inTransfer == 2u && outTransfer == 3u)\n"
+        "          uboData.transferMode = 4u;       /* HLG -> linear scRGB */\n"
+        "        else if (inTransfer == 0u && outTransfer == 3u)\n"
+        "          uboData.transferMode = 5u;       /* SDR -> linear scRGB */\n"
+        "        else if (inTransfer == 0u && outTransfer == 0u && uboData.gamutMode != 0u)\n"
+        "          uboData.transferMode = 6u;       /* BT.2020 SDR -> BT.709 SDR */\n"
+        "      }\n",
+        "d3d11_video.cpp: decode DXGI_COLOR_SPACE_TYPE and drive Studio/Full + HDR/BT.2020 conversion",
+    )
+
+    replace_once(
+        root / "src/d3d11/shaders/d3d11_video_blit_frag.frag",
+        "#define EXPORT_RGBA (0u)\n"
+        "#define EXPORT_Y (1u)\n"
+        "#define EXPORT_CbCr (2u)\n",
+        "#define EXPORT_RGBA (0u)\n"
+        "#define EXPORT_Y (1u)\n"
+        "#define EXPORT_CbCr (2u)\n"
+        "\n"
+        "#define TRANSFER_NONE           (0u)\n"
+        "#define TRANSFER_PQ_TO_SDR      (1u)\n"
+        "#define TRANSFER_HLG_TO_SDR     (2u)\n"
+        "#define TRANSFER_PQ_TO_SCRGB    (3u)\n"
+        "#define TRANSFER_HLG_TO_SCRGB   (4u)\n"
+        "#define TRANSFER_SDR_TO_SCRGB   (5u)\n"
+        "#define TRANSFER_SDR_GAMUT_ONLY (6u)\n"
+        "\n"
+        "#define GAMUT_NONE              (0u)\n"
+        "#define GAMUT_2020_TO_709       (1u)\n",
+        "d3d11_video_blit_frag.frag: define HDR/BT.2020 transfer & gamut modes",
+    )
+
+    replace_once(
+        root / "src/d3d11/shaders/d3d11_video_blit_frag.frag",
+        "  bool is_planar;\n"
+        "  uint export_mode;\n"
+        "};\n",
+        "  bool is_planar;\n"
+        "  uint export_mode;\n"
+        "  uint transfer_mode;\n"
+        "  uint gamut_mode;\n"
+        "};\n",
+        "d3d11_video_blit_frag.frag: add transfer_mode & gamut_mode UBO fields",
+    )
+
+    replace_once(
+        root / "src/d3d11/shaders/d3d11_video_blit_frag.frag",
+        "void main() {\n",
+        "vec3 pq_eotf_nits(vec3 v) {\n"
+        "  v = clamp(v, 0.0f, 1.0f);\n"
+        "  const float m1 = 2610.0f / 16384.0f;\n"
+        "  const float m2 = 2523.0f / 32.0f;\n"
+        "  const float c1 = 3424.0f / 4096.0f;\n"
+        "  const float c2 = 2413.0f / 128.0f;\n"
+        "  const float c3 = 2392.0f / 128.0f;\n"
+        "  vec3 np = pow(v, vec3(1.0f / m2));\n"
+        "  vec3 num = max(np - c1, vec3(0.0f));\n"
+        "  vec3 den = max(c2 - c3 * np, vec3(1e-6f));\n"
+        "  return 10000.0f * pow(num / den, vec3(1.0f / m1));\n"
+        "}\n"
+        "\n"
+        "vec3 hlg_eotf_nits(vec3 v) {\n"
+        "  v = clamp(v, 0.0f, 1.0f);\n"
+        "  const float a = 0.17883277f;\n"
+        "  const float b = 0.28466892f;\n"
+        "  const float c = 0.55991073f;\n"
+        "  vec3 lo = (v * v) * (1.0f / 3.0f);\n"
+        "  vec3 hi = (exp((v - c) / a) + b) * (1.0f / 12.0f);\n"
+        "  vec3 scene = mix(lo, hi, greaterThan(v, vec3(0.5f)));\n"
+        "  float ys = dot(scene, vec3(0.2627f, 0.6780f, 0.0593f));\n"
+        "  return 1000.0f * scene * pow(max(ys, 1e-6f), 0.2f);\n"
+        "}\n"
+        "\n"
+        "vec3 bt2020_to_bt709(vec3 c) {\n"
+        "  return vec3(\n"
+        "     1.660491f * c.r - 0.587641f * c.g - 0.072850f * c.b,\n"
+        "    -0.124550f * c.r + 1.132900f * c.g - 0.008349f * c.b,\n"
+        "    -0.018151f * c.r - 0.100579f * c.g + 1.118730f * c.b\n"
+        "  );\n"
+        "}\n"
+        "\n"
+        "vec3 tonemap_hdr_to_sdr(vec3 lin) {\n"
+        "  lin = max(lin, vec3(0.0f));\n"
+        "  float peak = max(max(lin.r, lin.g), lin.b);\n"
+        "  const float knee = 0.75f;\n"
+        "  if (peak > knee) {\n"
+        "    float d = peak - knee;\n"
+        "    float head = 1.0f - knee;\n"
+        "    float mapped = knee + head * (d / (head + d));\n"
+        "    lin *= (mapped / peak);\n"
+        "  }\n"
+        "  return clamp(lin, 0.0f, 1.0f);\n"
+        "}\n"
+        "\n"
+        "vec3 srgb_oetf(vec3 c) {\n"
+        "  c = clamp(c, 0.0f, 1.0f);\n"
+        "  vec3 lo = c * 12.92f;\n"
+        "  vec3 hi = 1.055f * pow(c, vec3(1.0f / 2.4f)) - 0.055f;\n"
+        "  return mix(lo, hi, greaterThan(c, vec3(0.0031308f)));\n"
+        "}\n"
+        "\n"
+        "void main() {\n",
+        "d3d11_video_blit_frag.frag: add PQ/HLG EOTF, BT.2020->BT.709 gamut, tone-mapping, and sRGB OETF",
+    )
+
+    replace_once(
+        root / "src/d3d11/shaders/d3d11_video_blit_frag.frag",
+        "  if (export_mode == EXPORT_RGBA)\n"
+        "    o_color = accum;\n",
+        "  if (export_mode == EXPORT_RGBA && transfer_mode != TRANSFER_NONE) {\n"
+        "    vec3 lin = accum.rgb;\n"
+        "    if (transfer_mode == TRANSFER_PQ_TO_SDR) {\n"
+        "      lin = pq_eotf_nits(lin) * (1.0f / 203.0f);\n"
+        "    } else if (transfer_mode == TRANSFER_HLG_TO_SDR) {\n"
+        "      lin = hlg_eotf_nits(lin) * (1.0f / 203.0f);\n"
+        "    } else if (transfer_mode == TRANSFER_PQ_TO_SCRGB) {\n"
+        "      lin = pq_eotf_nits(lin) * (1.0f / 80.0f);\n"
+        "    } else if (transfer_mode == TRANSFER_HLG_TO_SCRGB) {\n"
+        "      lin = hlg_eotf_nits(lin) * (1.0f / 80.0f);\n"
+        "    } else {\n"
+        "      lin = pow(clamp(lin, 0.0f, 1.0f), vec3(2.2f));\n"
+        "    }\n"
+        "\n"
+        "    if (gamut_mode == GAMUT_2020_TO_709)\n"
+        "      lin = bt2020_to_bt709(lin);\n"
+        "\n"
+        "    if (transfer_mode == TRANSFER_PQ_TO_SDR || transfer_mode == TRANSFER_HLG_TO_SDR)\n"
+        "      accum.rgb = srgb_oetf(tonemap_hdr_to_sdr(lin));\n"
+        "    else if (transfer_mode == TRANSFER_SDR_GAMUT_ONLY)\n"
+        "      accum.rgb = srgb_oetf(lin);\n"
+        "    else\n"
+        "      accum.rgb = lin;\n"
+        "  }\n"
+        "\n"
+        "  if (export_mode == EXPORT_RGBA)\n"
+        "    o_color = accum;\n",
+        "d3d11_video_blit_frag.frag: execute PQ/HLG/BT.2020 tone-mapping & color-space conversion",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 
