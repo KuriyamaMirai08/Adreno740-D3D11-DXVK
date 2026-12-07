@@ -35,6 +35,21 @@ HRESULT DXVK_ReadBufferBytes(
     ID3D11Device1 *device, ID3D11DeviceContext1 *ctx,
     ID3D11Resource *res, UINT offset, UINT size, void *dst);
 
+/* Zero-copy QcomIris -> Turnip/DXVK GPU hardware buffer-to-image transfer (0 CPU pixel copies!) */
+HRESULT DXVK_ImportVideoBuffer(
+    ID3D11Device1 *device, VkBuffer vkBuf, uint64_t size, void **ppDxvkBuf);
+void DXVK_ReleaseVideoBuffer(void *pDxvkBuf);
+HRESULT DXVK_CopyVideoBufferToTexture2D(
+    ID3D11DeviceContext1 *ctx, ID3D11Resource *dstRes,
+    UINT mipSlice, UINT arraySlice,
+    void *pSrcDxvkBuf, uint32_t srcStride, uint32_t srcHeight,
+    uint32_t dstWidth, uint32_t dstHeight,
+    uint64_t *outSeqNum);
+BOOL DXVK_IsVideoBufferInUse(
+    ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum);
+void DXVK_WaitVideoBuffer(
+    ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum);
+
 #ifdef __cplusplus
 }
 #endif

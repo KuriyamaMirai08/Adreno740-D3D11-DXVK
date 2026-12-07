@@ -529,6 +529,16 @@ def main() -> None:
         "dxvk_fence.cpp: return UINT64_MAX on failed semaphore query per D3D11Fence spec",
     )
 
+    replace_once(
+        root / "src/d3d11/d3d11_context_imm.h",
+        "    friend class D3D11VideoContext;\n"
+        "    friend class D3D11DXGIKeyedMutex;\n",
+        "    friend class D3D11VideoContext;\n"
+        "    friend class D3D11DXGIKeyedMutex;\n"
+        "    friend struct A740DxvkVideoBridge;\n",
+        "d3d11_context_imm.h: grant A740DxvkVideoBridge friend access for zero-copy GPU video copy",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 

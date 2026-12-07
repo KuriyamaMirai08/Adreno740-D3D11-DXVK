@@ -55,18 +55,32 @@ struct A740PendingDpbSlot {
     UINT            firstArraySlice;
 };
 
+struct A740VideoZcSlot {
+    VkBuffer       vkBuf;
+    VkDeviceMemory vkMem;
+    uint32_t       gemHandle;
+    uint32_t       size;
+    void          *dxvkBuf;
+    bool           heldByGpu;
+    uint64_t       copySeq;
+};
+
 struct A740VideoDecoder {
     D3D11_1DDI_VIDEO_DECODER_DESC   desc;
     D3D11_1DDI_VIDEO_DECODER_CONFIG config;
     uint32_t                        codec;
     bool                            is10Bit;
+    bool                            zcEnabled;
     HANDLE                          hDev;
     uint32_t                        sessionHandle;
     uint32_t                        outStride;
     uint32_t                        outHeight;
+    uint32_t                        zcBufCount;
+    uint32_t                        zcHwQueued;
     uint64_t                        frameIdx;
     A740VideoDecoderOutputView     *activeView;
     A740PendingDpbSlot              pending[A740_VIDEO_PENDING_SLOTS];
+    A740VideoZcSlot                 zcBufs[IRIS_ZC_MAX_BUFS];
     uint8_t                        *ppBuf;
     size_t                          ppCap;
     size_t                          ppLen;
@@ -156,6 +170,16 @@ static bool a740_video_decode_enabled(void) {
         s_cached = (n > 0 && buf[0] == '0') ? 0 : 1;
     }
     return s_cached != 0;
+}
+
+static bool a740_video_zc_enabled(void) {
+    static int s_zc = -1;
+    if (s_zc < 0) {
+        char buf[16];
+        DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ZC", buf, sizeof(buf));
+        s_zc = (n > 0 && buf[0] == '0') ? 0 : 1;
+    }
+    return s_zc != 0;
 }
 
 static bool a740_video_av1_dxva_enabled(void) {
@@ -335,7 +359,8 @@ static HRESULT APIENTRY Video_CreateDecoder(
     D3D10DDI_HDEVICE hDevice, const D3D11_1DDIARG_CREATEVIDEODECODER *pCreate,
     D3D11_1DDI_HDECODE hDecode, D3D11_1DDI_HRTDECODE hRTDecode)
 {
-    (void)hDevice; (void)hRTDecode;
+    (void)hRTDecode;
+    A740D11Device *dev = cast_dev(hDevice);
     if (!pCreate || !hDecode.pDrvPrivate)
         return E_INVALIDARG;
 
@@ -363,13 +388,19 @@ static HRESULT APIENTRY Video_CreateDecoder(
         return E_FAIL;
     }
 
+    bool tryZc = a740_video_zc_enabled() && dev && dev->vk_dev != VK_NULL_HANDLE &&
+                 dev->vk_CreateBuffer != NULL && dev->vk_DestroyBuffer != NULL &&
+                 dev->vk_BindBufferMemory2 != NULL && dev->vk_GetBufferMemoryRequirements2 != NULL &&
+                 dev->vk_GetMemoryWin32HandleKHR != NULL;
+
     WIN_IRIS_OPEN_REQ req = {};
     WIN_IRIS_OPEN_RESP resp = {};
     DWORD ret = 0;
     req.codec        = codec;
     req.coded_width  = pCreate->Desc.SampleWidth;
     req.coded_height = pCreate->Desc.SampleHeight;
-    req.flags        = WIN_IRIS_OPEN_FLAG_DECODE_ORDER;
+    req.flags        = WIN_IRIS_OPEN_FLAG_DECODE_ORDER |
+                       (tryZc ? WIN_IRIS_OPEN_FLAG_EXTERNAL_OUT_BUFS : 0u);
     if (!DeviceIoControl(hDev, IOCTL_IRIS_OPEN_SESSION, &req, sizeof(req),
                          &resp, sizeof(resp), &ret, NULL) ||
         resp.status != 0 || resp.session_handle == 0u) {
@@ -380,15 +411,16 @@ static HRESULT APIENTRY Video_CreateDecoder(
 
     dec->hDev          = hDev;
     dec->sessionHandle = resp.session_handle;
+    dec->zcEnabled     = tryZc;
     if (resp.output_height) dec->outHeight = resp.output_height;
     if (resp.output_width) {
         dec->outStride = a740_d11_iris_row_bytes(
             resp.output_width, pCreate->Desc.SampleWidth,
             dec->outHeight, resp.output_size, dec->is10Bit);
     }
-    A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%uB h=%u 10bit=%d dec_order=1)",
+    A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%uB h=%u 10bit=%d dec_order=1 zc=%d)",
               dec->sessionHandle, codec, pCreate->Desc.SampleWidth, pCreate->Desc.SampleHeight,
-              dec->outStride, dec->outHeight, (int)dec->is10Bit);
+              dec->outStride, dec->outHeight, (int)dec->is10Bit, (int)dec->zcEnabled);
     return S_OK;
 }
 
@@ -433,13 +465,66 @@ static bool a740_video_pending_take(
     return true;
 }
 
+static int a740_video_find_wc_mem_type(A740D11Device *dev, uint32_t reqBits) {
+    if (!dev || !dev->vk_GetPhysicalDeviceMemoryProperties2)
+        return -1;
+    VkPhysicalDeviceMemoryProperties2 props = {};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    dev->vk_GetPhysicalDeviceMemoryProperties2(dev->vk_phys, &props);
+    /* Prefer DEVICE_LOCAL without HOST_CACHED (Turnip Type 0 = MSM_BO_WC, NC OSH -> zero cache flush!) */
+    for (uint32_t i = 0; i < props.memoryProperties.memoryTypeCount; i++) {
+        if (!(reqBits & (1u << i))) continue;
+        VkMemoryPropertyFlags f = props.memoryProperties.memoryTypes[i].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+            return (int)i;
+    }
+    for (uint32_t i = 0; i < props.memoryProperties.memoryTypeCount; i++) {
+        if (reqBits & (1u << i))
+            return (int)i;
+    }
+    return -1;
+}
+
+static void a740_video_zc_destroy_vk_slots(A740D11Device *dev, A740VideoZcSlot *slots, uint32_t count) {
+    if (!dev || !slots) return;
+    for (uint32_t i = 0; i < count && i < IRIS_ZC_MAX_BUFS; i++) {
+        if (slots[i].dxvkBuf) {
+            DXVK_ReleaseVideoBuffer(slots[i].dxvkBuf);
+            slots[i].dxvkBuf = NULL;
+        }
+        if (slots[i].vkBuf != VK_NULL_HANDLE && dev->vk_DestroyBuffer) {
+            dev->vk_DestroyBuffer(dev->vk_dev, slots[i].vkBuf, NULL);
+            slots[i].vkBuf = VK_NULL_HANDLE;
+        }
+        if (slots[i].vkMem != VK_NULL_HANDLE && dev->vk_FreeMemory) {
+            dev->vk_FreeMemory(dev->vk_dev, slots[i].vkMem, NULL);
+            slots[i].vkMem = VK_NULL_HANDLE;
+        }
+        memset(&slots[i], 0, sizeof(slots[i]));
+    }
+}
+
 static VOID APIENTRY Video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode) {
-    (void)hDevice;
+    A740D11Device *dev = cast_dev(hDevice);
     A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(hDecode.pDrvPrivate);
     if (!dec)
         return;
+    /* 1. Wait for any in-flight GPU copies reading zero-copy buffers and drop DXVK wrappers */
+    if (dev && dev->base.pCtx1) {
+        for (uint32_t i = 0; i < dec->zcBufCount && i < IRIS_ZC_MAX_BUFS; i++) {
+            if (dec->zcBufs[i].heldByGpu && dec->zcBufs[i].dxvkBuf) {
+                DXVK_WaitVideoBuffer(dev->base.pCtx1, dec->zcBufs[i].dxvkBuf, dec->zcBufs[i].copySeq);
+                dec->zcBufs[i].heldByGpu = false;
+            }
+            if (dec->zcBufs[i].dxvkBuf) {
+                DXVK_ReleaseVideoBuffer(dec->zcBufs[i].dxvkBuf);
+                dec->zcBufs[i].dxvkBuf = NULL;
+            }
+        }
+    }
     for (uint32_t i = 0; i < A740_VIDEO_PENDING_SLOTS; i++)
         a740_video_pending_clear_slot(&dec->pending[i]);
+    /* 2. Close Iris session FIRST so QcomIris unmaps Iris SMMU & unpins A740_BOs before vkFreeMemory */
     if (dec->hDev != INVALID_HANDLE_VALUE && dec->sessionHandle != 0u) {
         WIN_IRIS_CLOSE_REQ req = { dec->sessionHandle, 0u };
         DWORD ret = 0;
@@ -449,6 +534,12 @@ static VOID APIENTRY Video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_H
     if (dec->hDev != INVALID_HANDLE_VALUE) {
         CloseHandle(dec->hDev);
         dec->hDev = INVALID_HANDLE_VALUE;
+    }
+    /* 3. Now destroy underlying Turnip VkBuffer + VkDeviceMemory cleanly */
+    if (dev && dec->zcBufCount > 0u) {
+        a740_video_zc_destroy_vk_slots(dev, dec->zcBufs, dec->zcBufCount);
+        dec->zcBufCount = 0u;
+        dec->zcHwQueued = 0u;
     }
     free(dec->ppBuf);   dec->ppBuf   = NULL; dec->ppCap   = 0u; dec->ppLen = 0u;
     free(dec->qmBuf);   dec->qmBuf   = NULL; dec->qmCap   = 0u; dec->qmLen = 0u;
@@ -559,6 +650,379 @@ static HRESULT a740_video_upload_resp(
     return hr;
 }
 
+static HRESULT a740_video_zc_alloc_and_attach(
+    A740D11Device *dev, A740VideoDecoder *dec, uint32_t minCount, uint32_t reqSize)
+{
+    if (!dev || !dec || !dev->base.pDev1 || !dev->base.pCtx1 || reqSize == 0u)
+        return E_INVALIDARG;
+
+    uint32_t cnt = minCount + 3u;
+    if (cnt < 6u) cnt = 6u;
+    if (cnt > IRIS_ZC_MAX_BUFS) cnt = IRIS_ZC_MAX_BUFS;
+    uint32_t alignedSize = (reqSize + 4095u) & ~4095u;
+
+    /* Preserve any previous DRC ring's VkBuffer/VkDeviceMemory until QcomIris detaches them */
+    A740VideoZcSlot oldSlots[IRIS_ZC_MAX_BUFS];
+    uint32_t oldCount = dec->zcBufCount;
+    memset(oldSlots, 0, sizeof(oldSlots));
+    if (oldCount > 0u) {
+        if (oldCount > IRIS_ZC_MAX_BUFS) oldCount = IRIS_ZC_MAX_BUFS;
+        for (uint32_t i = 0; i < oldCount; i++) {
+            if (dec->zcBufs[i].heldByGpu && dec->zcBufs[i].dxvkBuf) {
+                DXVK_WaitVideoBuffer(dev->base.pCtx1, dec->zcBufs[i].dxvkBuf, dec->zcBufs[i].copySeq);
+                dec->zcBufs[i].heldByGpu = false;
+            }
+            if (dec->zcBufs[i].dxvkBuf) {
+                DXVK_ReleaseVideoBuffer(dec->zcBufs[i].dxvkBuf);
+                dec->zcBufs[i].dxvkBuf = NULL;
+            }
+            oldSlots[i] = dec->zcBufs[i];
+            memset(&dec->zcBufs[i], 0, sizeof(dec->zcBufs[i]));
+        }
+        dec->zcBufCount = 0u;
+        dec->zcHwQueued = 0u;
+    }
+
+    A740VideoZcSlot newSlots[IRIS_ZC_MAX_BUFS];
+    memset(newSlots, 0, sizeof(newSlots));
+    WIN_IRIS_ATTACH_BUFS_REQ attachReq = {};
+    WIN_IRIS_ATTACH_BUFS_RESP attachResp = {};
+    attachReq.session_handle = dec->sessionHandle;
+    attachReq.buf_count      = cnt;
+
+    HRESULT hr = S_OK;
+    for (uint32_t i = 0; i < cnt; i++) {
+        VkExternalMemoryBufferCreateInfo extBuf = {};
+        extBuf.sType       = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        extBuf.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+
+        VkBufferCreateInfo bci = {};
+        bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.pNext       = &extBuf;
+        bci.size        = alignedSize;
+        bci.usage       = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        VkBuffer vkBuf = VK_NULL_HANDLE;
+        VkResult vkr = dev->vk_CreateBuffer(dev->vk_dev, &bci, NULL, &vkBuf);
+        if (vkr != VK_SUCCESS || vkBuf == VK_NULL_HANDLE) {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+
+        VkBufferMemoryRequirementsInfo2 reqInfo = {};
+        reqInfo.sType  = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+        reqInfo.buffer = vkBuf;
+        VkMemoryRequirements2 memReq = {};
+        memReq.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+        dev->vk_GetBufferMemoryRequirements2(dev->vk_dev, &reqInfo, &memReq);
+
+        int memIdx = a740_video_find_wc_mem_type(dev, memReq.memoryRequirements.memoryTypeBits);
+        if (memIdx < 0) {
+            dev->vk_DestroyBuffer(dev->vk_dev, vkBuf, NULL);
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+
+        VkDeviceSize allocBytes = memReq.memoryRequirements.size;
+        if (allocBytes < alignedSize) allocBytes = alignedSize;
+        allocBytes = (allocBytes + 4095u) & ~4095u;
+
+        VkMemoryDedicatedAllocateInfo dedicated = {};
+        dedicated.sType  = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated.buffer = vkBuf;
+
+        VkExportMemoryAllocateInfo exportInfo = {};
+        exportInfo.sType       = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exportInfo.pNext       = &dedicated;
+        exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+
+        VkMemoryAllocateInfo allocCi = {};
+        allocCi.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocCi.pNext           = &exportInfo;
+        allocCi.allocationSize  = allocBytes;
+        allocCi.memoryTypeIndex = (uint32_t)memIdx;
+
+        VkDeviceMemory vkMem = VK_NULL_HANDLE;
+        vkr = dev->vk_AllocateMemory(dev->vk_dev, &allocCi, NULL, &vkMem);
+        if (vkr != VK_SUCCESS || vkMem == VK_NULL_HANDLE) {
+            dev->vk_DestroyBuffer(dev->vk_dev, vkBuf, NULL);
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+
+        VkBindBufferMemoryInfo bindInfo = {};
+        bindInfo.sType        = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+        bindInfo.buffer       = vkBuf;
+        bindInfo.memory       = vkMem;
+        bindInfo.memoryOffset = 0u;
+        vkr = dev->vk_BindBufferMemory2(dev->vk_dev, 1u, &bindInfo);
+        if (vkr != VK_SUCCESS) {
+            dev->vk_FreeMemory(dev->vk_dev, vkMem, NULL);
+            dev->vk_DestroyBuffer(dev->vk_dev, vkBuf, NULL);
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+
+        VkMemoryGetWin32HandleInfoKHR getH = {};
+        getH.sType      = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+        getH.memory     = vkMem;
+        getH.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
+        HANDLE rawH = NULL;
+        vkr = dev->vk_GetMemoryWin32HandleKHR(dev->vk_dev, &getH, &rawH);
+        if (vkr != VK_SUCCESS || rawH == NULL) {
+            dev->vk_FreeMemory(dev->vk_dev, vkMem, NULL);
+            dev->vk_DestroyBuffer(dev->vk_dev, vkBuf, NULL);
+            hr = E_FAIL;
+            break;
+        }
+
+        void *dxvkBuf = NULL;
+        hr = DXVK_ImportVideoBuffer(dev->base.pDev1, vkBuf, alignedSize, &dxvkBuf);
+        if (FAILED(hr) || !dxvkBuf) {
+            dev->vk_FreeMemory(dev->vk_dev, vkMem, NULL);
+            dev->vk_DestroyBuffer(dev->vk_dev, vkBuf, NULL);
+            hr = FAILED(hr) ? hr : E_FAIL;
+            break;
+        }
+
+        newSlots[i].vkBuf     = vkBuf;
+        newSlots[i].vkMem     = vkMem;
+        newSlots[i].gemHandle = (uint32_t)(uintptr_t)rawH;
+        newSlots[i].size      = alignedSize;
+        newSlots[i].dxvkBuf   = dxvkBuf;
+        attachReq.gem_handles[i] = newSlots[i].gemHandle;
+        attachReq.buf_sizes[i]   = alignedSize;
+    }
+
+    if (SUCCEEDED(hr)) {
+        DWORD retBytes = 0;
+        BOOL ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_ATTACH_GPU_BUFS,
+                                  &attachReq, sizeof(attachReq),
+                                  &attachResp, sizeof(attachResp),
+                                  &retBytes, NULL);
+        if (!ok || retBytes < sizeof(attachResp) || attachResp.status != 0) {
+            A740_WARN("d3d11video: IOCTL_IRIS_ATTACH_GPU_BUFS failed ok=%d st=%d err=%lu",
+                      (int)ok, attachResp.status, (unsigned long)GetLastError());
+            hr = E_FAIL;
+        }
+    }
+
+    if (FAILED(hr)) {
+        a740_video_zc_destroy_vk_slots(dev, newSlots, cnt);
+        if (oldCount > 0u) {
+            /* Keep old slots referenced if attach failed before KMD detached them */
+            memcpy(dec->zcBufs, oldSlots, oldCount * sizeof(A740VideoZcSlot));
+            dec->zcBufCount = oldCount;
+        }
+        return hr;
+    }
+
+    /* Old slots are now unmapped from Iris SMMU & unpinned in Adreno740-KMD -> safe to free */
+    if (oldCount > 0u) {
+        a740_video_zc_destroy_vk_slots(dev, oldSlots, oldCount);
+    }
+
+    memcpy(dec->zcBufs, newSlots, cnt * sizeof(A740VideoZcSlot));
+    dec->zcBufCount = cnt;
+    dec->zcHwQueued = cnt;
+    if (attachResp.output_stride) dec->outStride = attachResp.output_stride;
+    if (attachResp.output_height) dec->outHeight = attachResp.output_height;
+    A740_INFO("d3d11video: ZERO-COPY attached %u GPU buffers (%u KiB each, stride=%u h=%u)",
+              cnt, alignedSize / 1024u, dec->outStride, dec->outHeight);
+    return S_OK;
+}
+
+static uint32_t a740_video_zc_collect_releases(
+    A740D11Device *dev, A740VideoDecoder *dec, bool forceWaitOldest)
+{
+    if (!dev || !dev->base.pCtx1 || !dec || dec->zcBufCount == 0u)
+        return 0u;
+
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < dec->zcBufCount && i < IRIS_ZC_MAX_BUFS; i++) {
+        if (dec->zcBufs[i].heldByGpu && dec->zcBufs[i].dxvkBuf) {
+            if (!DXVK_IsVideoBufferInUse(dev->base.pCtx1, dec->zcBufs[i].dxvkBuf, dec->zcBufs[i].copySeq)) {
+                dec->zcBufs[i].heldByGpu = false;
+                mask |= (1u << i);
+            }
+        }
+    }
+
+    if (mask == 0u && forceWaitOldest) {
+        uint32_t oldestIdx = IRIS_ZC_MAX_BUFS;
+        uint64_t oldestSeq = UINT64_MAX;
+        for (uint32_t i = 0; i < dec->zcBufCount && i < IRIS_ZC_MAX_BUFS; i++) {
+            if (dec->zcBufs[i].heldByGpu && dec->zcBufs[i].dxvkBuf && dec->zcBufs[i].copySeq <= oldestSeq) {
+                oldestSeq = dec->zcBufs[i].copySeq;
+                oldestIdx = i;
+            }
+        }
+        if (oldestIdx < dec->zcBufCount) {
+            DXVK_WaitVideoBuffer(dev->base.pCtx1, dec->zcBufs[oldestIdx].dxvkBuf, dec->zcBufs[oldestIdx].copySeq);
+            dec->zcBufs[oldestIdx].heldByGpu = false;
+            mask |= (1u << oldestIdx);
+            /* Reap any other buffers that also finished during that single flush/wait */
+            for (uint32_t i = 0; i < dec->zcBufCount && i < IRIS_ZC_MAX_BUFS; i++) {
+                if (dec->zcBufs[i].heldByGpu && dec->zcBufs[i].dxvkBuf) {
+                    if (!DXVK_IsVideoBufferInUse(dev->base.pCtx1, dec->zcBufs[i].dxvkBuf, dec->zcBufs[i].copySeq)) {
+                        dec->zcBufs[i].heldByGpu = false;
+                        mask |= (1u << i);
+                    }
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+static HRESULT a740_video_zc_submit_gpu_copy(
+    A740D11Device *dev, A740VideoDecoder *dec, const WIN_IRIS_DECODE_ZC_RESP *resp)
+{
+    if (!dev || !dev->base.pCtx1 || !dec || !resp || resp->status != IRIS_DECODE_STATUS_OK)
+        return S_OK;
+    if (resp->buf_index >= dec->zcBufCount || !dec->zcBufs[resp->buf_index].dxvkBuf)
+        return E_FAIL;
+
+    A740PendingDpbSlot target = {};
+    bool ownedRef = false;
+    if (resp->timestamp_us != 0u) {
+        if (!a740_video_pending_take(dec, resp->timestamp_us, &target)) {
+            /* Stale tag: release buffer back to Iris on next call without copying */
+            dec->zcBufs[resp->buf_index].heldByGpu = true;
+            dec->zcBufs[resp->buf_index].copySeq   = 0u;
+            return S_OK;
+        }
+        ownedRef = true;
+    } else if (dec->activeView && dec->activeView->pRes && dec->activeView->pRes->base.pResource) {
+        A740D11Resource *dstRes = dec->activeView->pRes;
+        target.pResource       = dstRes->base.pResource;
+        target.width           = dstRes->base.Width;
+        target.height          = dstRes->base.Height;
+        target.format          = dstRes->base.Format;
+        target.mipLevels       = dstRes->base.MipLevels ? dstRes->base.MipLevels : 1u;
+        target.mipSlice        = dec->activeView->mipSlice;
+        target.firstArraySlice = dec->activeView->firstArraySlice;
+    } else {
+        dec->zcBufs[resp->buf_index].heldByGpu = true;
+        dec->zcBufs[resp->buf_index].copySeq   = 0u;
+        return S_OK;
+    }
+
+    uint32_t outH   = resp->out_height ? resp->out_height : dec->outHeight;
+    bool is10       = (resp->bit_depth == 10u || target.format == DXGI_FORMAT_P010 || dec->is10Bit);
+    uint32_t stride = a740_d11_iris_row_bytes(
+        resp->out_width ? resp->out_width : dec->outStride,
+        target.width, outH, dec->zcBufs[resp->buf_index].size, is10);
+    if (resp->out_height) dec->outHeight = resp->out_height;
+    if (stride)           dec->outStride = stride;
+
+    uint64_t copySeq = 0u;
+    HRESULT hr = DXVK_CopyVideoBufferToTexture2D(
+        dev->base.pCtx1, target.pResource,
+        target.mipSlice, target.firstArraySlice,
+        dec->zcBufs[resp->buf_index].dxvkBuf,
+        stride, outH, target.width, target.height, &copySeq);
+
+    dec->zcBufs[resp->buf_index].heldByGpu = true;
+    dec->zcBufs[resp->buf_index].copySeq   = SUCCEEDED(hr) ? copySeq : 0u;
+
+    if (ownedRef && target.pResource)
+        target.pResource->Release();
+    return hr;
+}
+
+static HRESULT a740_video_execute_frame_zc(
+    A740D11Device *dev, A740VideoDecoder *dec, size_t normLen)
+{
+    size_t inTotal = sizeof(WIN_IRIS_DECODE_ZC_REQ) + normLen;
+    if (!a740_video_ensure_cap(&dec->ioBuf, &dec->ioCap, inTotal))
+        return E_OUTOFMEMORY;
+
+    uint64_t tag = ++dec->frameIdx;
+    if (tag == 0u) tag = ++dec->frameIdx;
+    a740_video_pending_record(dec, tag, dec->activeView);
+
+    uint32_t relMask = a740_video_zc_collect_releases(
+        dev, dec, (dec->zcBufCount > 0u && dec->zcHwQueued < 2u));
+
+    WIN_IRIS_DECODE_ZC_REQ *req = reinterpret_cast<WIN_IRIS_DECODE_ZC_REQ *>(dec->ioBuf);
+    memset(req, 0, sizeof(*req));
+    req->session_handle   = dec->sessionHandle;
+    req->flags            = 0u;
+    req->timestamp_us     = tag;
+    req->in_bytes         = (uint32_t)normLen;
+    req->release_buf_mask = relMask;
+    memcpy(dec->ioBuf + sizeof(WIN_IRIS_DECODE_ZC_REQ), dec->normBuf, normLen);
+
+    WIN_IRIS_DECODE_ZC_RESP resp = {};
+    DWORD retBytes = 0;
+    BOOL ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_DECODE_ZC,
+                              dec->ioBuf, (DWORD)inTotal,
+                              &resp, sizeof(resp),
+                              &retBytes, NULL);
+    if (!ok || retBytes < sizeof(resp))
+        return E_FAIL;
+
+    dec->zcHwQueued = resp.hw_queued_count;
+
+    if (resp.status == IRIS_DECODE_STATUS_NEED_BUFS) {
+        HRESULT hr = a740_video_zc_alloc_and_attach(dev, dec, resp.min_buf_count, resp.req_buf_size);
+        if (FAILED(hr))
+            return hr;
+
+        /* Pull the decoded frame now that GPU output buffers are attached to Iris HW */
+        WIN_IRIS_DECODE_ZC_REQ pullReq = {};
+        pullReq.session_handle   = dec->sessionHandle;
+        pullReq.flags            = 0u;
+        pullReq.release_buf_mask = a740_video_zc_collect_releases(dev, dec, false);
+        memset(&resp, 0, sizeof(resp));
+        retBytes = 0;
+        ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_DECODE_ZC,
+                             &pullReq, sizeof(pullReq),
+                             &resp, sizeof(resp),
+                             &retBytes, NULL);
+        if (!ok || retBytes < sizeof(resp))
+            return E_FAIL;
+        dec->zcHwQueued = resp.hw_queued_count;
+    }
+
+    uint64_t lastOutTag = resp.timestamp_us;
+    if (resp.status == IRIS_DECODE_STATUS_OK) {
+        HRESULT hr = a740_video_zc_submit_gpu_copy(dev, dec, &resp);
+        if (FAILED(hr))
+            return hr;
+    }
+
+    /* Non-blocking drain of any additional primed ready frames (64B IOCTL, zero CPU copy) */
+    for (UINT pull = 0u; pull < 4u && resp.status == IRIS_DECODE_STATUS_OK && lastOutTag != tag; pull++) {
+        WIN_IRIS_DECODE_ZC_REQ pullReq = {};
+        pullReq.session_handle   = dec->sessionHandle;
+        pullReq.flags            = IRIS_DECODE_FLAG_NONBLOCK;
+        pullReq.release_buf_mask = a740_video_zc_collect_releases(dev, dec, false);
+        memset(&resp, 0, sizeof(resp));
+        retBytes = 0;
+        ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_DECODE_ZC,
+                             &pullReq, sizeof(pullReq),
+                             &resp, sizeof(resp),
+                             &retBytes, NULL);
+        if (!ok || retBytes < sizeof(resp))
+            break;
+        dec->zcHwQueued = resp.hw_queued_count;
+        if (resp.status == IRIS_DECODE_STATUS_NEED_BUFS) {
+            (void)a740_video_zc_alloc_and_attach(dev, dec, resp.min_buf_count, resp.req_buf_size);
+            break;
+        }
+        if (resp.status != IRIS_DECODE_STATUS_OK)
+            break;
+        lastOutTag = resp.timestamp_us;
+        HRESULT hr = a740_video_zc_submit_gpu_copy(dev, dec, &resp);
+        if (FAILED(hr))
+            return hr;
+    }
+    return S_OK;
+}
+
 static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *dec) {
     if (!dev || !dev->base.pCtx1 || !dec || dec->bsLen == 0u)
         return S_OK;
@@ -637,10 +1101,42 @@ static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *de
     if (normLen == 0u)
         return S_OK;
 
+    /* Standard Zero-Copy GPU DMA-BUF path (Adreno740 GEM BO <-> Iris SMMU -> GPU 2D BLT) */
+    if (dec->zcEnabled) {
+        HRESULT zcHr = a740_video_execute_frame_zc(dev, dec, normLen);
+        if (SUCCEEDED(zcHr))
+            return S_OK;
+        /* Graceful fallback if running against an older QcomIris.sys/Adreno740.sys without ZC */
+        if (dec->zcBufCount == 0u) {
+            A740_WARN("d3d11video: zero-copy path failed hr=0x%08lx before attach, falling back to legacy IOCTL",
+                      (unsigned long)zcHr);
+            dec->zcEnabled = false;
+            /* Re-open session without EXTERNAL_OUT_BUFS so QcomIris allocates internal output buffers */
+            WIN_IRIS_CLOSE_REQ creq = { dec->sessionHandle, 0u };
+            DWORD cret = 0;
+            DeviceIoControl(dec->hDev, IOCTL_IRIS_CLOSE_SESSION, &creq, sizeof(creq), NULL, 0, &cret, NULL);
+            WIN_IRIS_OPEN_REQ oreq = {};
+            WIN_IRIS_OPEN_RESP oresp = {};
+            oreq.codec        = dec->codec;
+            oreq.coded_width  = dec->desc.SampleWidth;
+            oreq.coded_height = dec->desc.SampleHeight;
+            oreq.flags        = WIN_IRIS_OPEN_FLAG_DECODE_ORDER;
+            if (!DeviceIoControl(dec->hDev, IOCTL_IRIS_OPEN_SESSION, &oreq, sizeof(oreq),
+                                 &oresp, sizeof(oresp), &cret, NULL) ||
+                oresp.status != 0 || oresp.session_handle == 0u) {
+                dec->sessionHandle = 0u;
+                return E_FAIL;
+            }
+            dec->sessionHandle = oresp.session_handle;
+        } else {
+            return zcHr;
+        }
+    }
+
     size_t inTotal      = sizeof(WIN_IRIS_DECODE_REQ) + normLen;
-    size_t outPixelsCap = (size_t)dec->outStride * (size_t)dec->outHeight * 3u;
-    if (outPixelsCap < (4u * 1024u * 1024u))
-        outPixelsCap = 4u * 1024u * 1024u;
+    size_t outPixelsCap = (size_t)dec->outStride * ((size_t)dec->outHeight + (size_t)((dec->outHeight + 1u) / 2u));
+    if (outPixelsCap < (256u * 1024u))
+        outPixelsCap = 256u * 1024u;
     size_t outTotal = sizeof(WIN_IRIS_DECODE_RESP) + outPixelsCap;
     size_t needIo   = inTotal > outTotal ? inTotal : outTotal;
     if (!a740_video_ensure_cap(&dec->ioBuf, &dec->ioCap, needIo))
@@ -717,7 +1213,7 @@ static VOID APIENTRY Video_DecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_
         dec->scLen      = 0u;
         dec->bsLen      = 0u;
     }
-    if (dev && dev->base.pCtx1)
+    if (dev && dev->base.pCtx1 && (!dec || !dec->zcEnabled))
         dev->base.pCtx1->Flush();
 }
 

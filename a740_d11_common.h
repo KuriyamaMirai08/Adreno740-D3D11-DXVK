@@ -65,6 +65,10 @@ typedef struct A740D11Adapter {
 #define A740_VK_DEVICE_FUNCS \
     X(AllocateMemory) \
     X(FreeMemory) \
+    X(CreateBuffer) \
+    X(DestroyBuffer) \
+    X(BindBufferMemory2) \
+    X(GetBufferMemoryRequirements2) \
     X(CreateImage) \
     X(DestroyImage) \
     X(BindImageMemory2) \

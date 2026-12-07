@@ -3,15 +3,162 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  * Adapted from Droid-VM/virtio-d3d11 dxvk.cpp.
  */
+#include <algorithm>
 #include <cstring>
 
 #include <d3d11_buffer.h>
+#include <d3d11_context_imm.h>
 #include <d3d11_device.h>
 #include <d3d11_fence.h>
 #include <d3d11_texture.h>
 #include <dxgi_interfaces.h>
 #include <dxgi_factory.h>
 #include <dxgi_adapter.h>
+
+namespace dxvk {
+
+struct A740DxvkVideoBridge {
+  static HRESULT ImportVideoBuffer(
+      ID3D11Device1 *device, VkBuffer vkBuf, uint64_t size, void **ppDxvkBuf) {
+    if (!device || vkBuf == VK_NULL_HANDLE || size == 0u || !ppDxvkBuf)
+      return E_INVALIDARG;
+    *ppDxvkBuf = nullptr;
+    try {
+      auto *d3d11Dev = static_cast<D3D11Device *>(device);
+      Rc<DxvkDevice> dxvkDev = d3d11Dev->GetDXVKDevice();
+      if (dxvkDev == nullptr)
+        return E_FAIL;
+
+      DxvkBufferCreateInfo ci = { };
+      ci.size   = size;
+      ci.usage  = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      ci.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      ci.access = VK_ACCESS_TRANSFER_READ_BIT;
+
+      DxvkBufferImportInfo imp = { };
+      imp.buffer = vkBuf;
+      imp.offset = 0u;
+      imp.mapPtr = nullptr;
+
+      Rc<DxvkBuffer> buf = dxvkDev->importBuffer(ci, imp, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      if (buf == nullptr)
+        return E_OUTOFMEMORY;
+      *ppDxvkBuf = new Rc<DxvkBuffer>(std::move(buf));
+      return S_OK;
+    } catch (const DxvkError &e) {
+      Logger::err(e.message());
+      return E_FAIL;
+    }
+  }
+
+  static void ReleaseVideoBuffer(void *pDxvkBuf) {
+    if (!pDxvkBuf)
+      return;
+    delete static_cast<Rc<DxvkBuffer> *>(pDxvkBuf);
+  }
+
+  static HRESULT CopyVideoBufferToTexture2D(
+      ID3D11DeviceContext1 *ctx, ID3D11Resource *dstRes,
+      UINT mipSlice, UINT arraySlice,
+      void *pSrcDxvkBuf, uint32_t srcStride, uint32_t srcHeight,
+      uint32_t dstWidth, uint32_t dstHeight,
+      uint64_t *outSeqNum) {
+    if (!ctx || !dstRes || !pSrcDxvkBuf || srcStride == 0u || srcHeight == 0u)
+      return E_INVALIDARG;
+
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    dstRes->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+      return E_INVALIDARG;
+
+    auto *tex2d = static_cast<D3D11Texture2D *>(dstRes);
+    D3D11CommonTexture *commonTex = tex2d->GetCommonTexture();
+    if (!commonTex)
+      return E_INVALIDARG;
+
+    const D3D11_COMMON_TEXTURE_DESC *desc = commonTex->Desc();
+    Rc<DxvkImage> dstImage = commonTex->GetImage();
+    if (!desc || dstImage == nullptr)
+      return E_INVALIDARG;
+    if (mipSlice >= desc->MipLevels || arraySlice >= desc->ArraySize)
+      return E_INVALIDARG;
+
+    const DxvkFormatInfo *fmtInfo = dstImage->formatInfo();
+    if (!fmtInfo || !fmtInfo->flags.test(DxvkFormatFlag::MultiPlane))
+      return E_INVALIDARG;
+
+    uint32_t copyW = std::min<uint32_t>(dstWidth ? dstWidth : desc->Width, desc->Width) & ~1u;
+    uint32_t copyH = std::min<uint32_t>(dstHeight ? dstHeight : desc->Height, desc->Height) & ~1u;
+    if (copyW == 0u || copyH == 0u)
+      return S_OK;
+
+    Rc<DxvkBuffer> srcBuf = *static_cast<Rc<DxvkBuffer> *>(pSrcDxvkBuf);
+    if (srcBuf == nullptr)
+      return E_INVALIDARG;
+    VkDeviceSize uvOffset = static_cast<VkDeviceSize>(srcStride) * static_cast<VkDeviceSize>(srcHeight);
+    VkDeviceSize needEnd  = uvOffset + static_cast<VkDeviceSize>(srcStride) * static_cast<VkDeviceSize>(copyH / 2u);
+    if (needEnd > srcBuf->info().size)
+      return E_INVALIDARG;
+
+    auto *immCtx = static_cast<D3D11ImmediateContext *>(ctx);
+    D3D10DeviceLock lock = immCtx->LockContext();
+
+    VkExtent3D extent = { copyW, copyH, 1u };
+    VkImageSubresourceLayers sub0 = { VK_IMAGE_ASPECT_PLANE_0_BIT, mipSlice, arraySlice, 1u };
+    VkImageSubresourceLayers sub1 = { VK_IMAGE_ASPECT_PLANE_1_BIT, mipSlice, arraySlice, 1u };
+
+    immCtx->EmitCs([
+      cDstImage = std::move(dstImage),
+      cSrcBuf   = std::move(srcBuf),
+      cSub0     = sub0,
+      cSub1     = sub1,
+      cExtent   = extent,
+      cStride   = static_cast<VkDeviceSize>(srcStride),
+      cUvOff    = uvOffset
+    ] (DxvkContext *c) {
+      c->copyBufferToImage(
+        cDstImage, cSub0, VkOffset3D { 0, 0, 0 }, cExtent,
+        cSrcBuf, 0u, cStride, 0u, VK_FORMAT_UNDEFINED);
+      c->copyBufferToImage(
+        cDstImage, cSub1, VkOffset3D { 0, 0, 0 }, cExtent,
+        cSrcBuf, cUvOff, cStride, 0u, VK_FORMAT_UNDEFINED);
+    });
+
+    UINT subres = D3D11CalcSubresource(mipSlice, arraySlice, desc->MipLevels);
+    uint64_t seqNum = immCtx->GetCurrentSequenceNumber();
+    immCtx->TrackTextureSequenceNumber(commonTex, subres);
+    if (outSeqNum)
+      *outSeqNum = seqNum;
+    return S_OK;
+  }
+
+  static BOOL IsVideoBufferInUse(
+      ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum) {
+    if (!ctx || !pDxvkBuf)
+      return FALSE;
+    auto *immCtx = static_cast<D3D11ImmediateContext *>(ctx);
+    const Rc<DxvkBuffer> &buf = *static_cast<Rc<DxvkBuffer> *>(pDxvkBuf);
+    if (buf == nullptr)
+      return FALSE;
+    if (immCtx->m_csThread.lastSequenceNumber() < seqNum)
+      return TRUE;
+    return buf->isInUse(DxvkAccess::Read) ? TRUE : FALSE;
+  }
+
+  static void WaitVideoBuffer(
+      ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum) {
+    if (!ctx || !pDxvkBuf)
+      return;
+    auto *immCtx = static_cast<D3D11ImmediateContext *>(ctx);
+    const Rc<DxvkBuffer> &buf = *static_cast<Rc<DxvkBuffer> *>(pDxvkBuf);
+    if (buf == nullptr)
+      return;
+    D3D10DeviceLock lock = immCtx->LockContext();
+    immCtx->WaitForResource(*buf, seqNum, D3D11_MAP_WRITE, 0u);
+  }
+};
+
+} /* namespace dxvk */
 
 extern "C" {
 #include "a740_dxvk.h"
@@ -182,6 +329,41 @@ HRESULT DXVK_ReadBufferBytes(
     }
     stg->Release();
     return hr;
+}
+
+HRESULT DXVK_ImportVideoBuffer(
+    ID3D11Device1 *device, VkBuffer vkBuf, uint64_t size, void **ppDxvkBuf)
+{
+    return dxvk::A740DxvkVideoBridge::ImportVideoBuffer(device, vkBuf, size, ppDxvkBuf);
+}
+
+void DXVK_ReleaseVideoBuffer(void *pDxvkBuf)
+{
+    dxvk::A740DxvkVideoBridge::ReleaseVideoBuffer(pDxvkBuf);
+}
+
+HRESULT DXVK_CopyVideoBufferToTexture2D(
+    ID3D11DeviceContext1 *ctx, ID3D11Resource *dstRes,
+    UINT mipSlice, UINT arraySlice,
+    void *pSrcDxvkBuf, uint32_t srcStride, uint32_t srcHeight,
+    uint32_t dstWidth, uint32_t dstHeight,
+    uint64_t *outSeqNum)
+{
+    return dxvk::A740DxvkVideoBridge::CopyVideoBufferToTexture2D(
+        ctx, dstRes, mipSlice, arraySlice, pSrcDxvkBuf, srcStride, srcHeight,
+        dstWidth, dstHeight, outSeqNum);
+}
+
+BOOL DXVK_IsVideoBufferInUse(
+    ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum)
+{
+    return dxvk::A740DxvkVideoBridge::IsVideoBufferInUse(ctx, pDxvkBuf, seqNum);
+}
+
+void DXVK_WaitVideoBuffer(
+    ID3D11DeviceContext1 *ctx, void *pDxvkBuf, uint64_t seqNum)
+{
+    dxvk::A740DxvkVideoBridge::WaitVideoBuffer(ctx, pDxvkBuf, seqNum);
 }
 
 } /* extern "C" */
