@@ -1733,12 +1733,22 @@ static HRESULT APIENTRY VP_Blt(
     if (streams != stackStreams)
         free(streams);
 
-    /* Shared video surfaces (e.g. Media Foundation MF_SA_D3D11_SHARED_WITHOUT_MUTEX):
-     * flush DXVK's CS thread into KMD's FIFO RING[2] without stalling the producer
-     * CPU thread so cross-device readers serialize on the GPU FIFO cleanly. */
+    /* Shared video surfaces:
+     * - KeyedMutex shared textures flush on IDXGIKeyedMutex::ReleaseSync() per D3D11 spec
+     *   (avoid redundant double-flush per frame across multi-stream video workloads).
+     * - Non-KeyedMutex shared textures (e.g. MF_SA_D3D11_SHARED_WITHOUT_MUTEX) issue an
+     *   async DXVK CS flush without stalling the caller thread on SynchronizeCsThread +
+     *   LockSubmissionQueue for every single 320p/1080p video frame. */
     if (SUCCEEDED(hr) && outV->pRes && outV->pRes->base.IsShared) {
-        if (FAILED(DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(dev->base.pDev1)) && dev->base.pCtx1)
+        const bool hasKeyedMutex =
+#ifdef D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
+            (outV->pRes->base.MiscFlags & D3D10_1_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u;
+#else
+            false;
+#endif
+        if (!hasKeyedMutex && dev->base.pCtx1) {
             dev->base.pCtx1->Flush();
+        }
     }
     return hr;
 }
