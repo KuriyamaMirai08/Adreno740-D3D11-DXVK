@@ -525,6 +525,28 @@ static bool a740_is_shared_ddi_misc(UINT misc_flags) {
     return a740_ddi_shared_misc_flags(misc_flags) != 0u;
 }
 
+#ifndef TOPAZGPU_NR_SCANOUT_HINT
+#define TOPAZGPU_NR_SCANOUT_HINT 0x1004u
+#endif
+
+static void a740_send_scanout_hint(A740D11Device *device, uint32_t enable) {
+    if (!device || !device->base.pAdapter || !device->base.pAdapter->hRTAdapter.handle ||
+        !device->base.KTCallbacks.pfnEscapeCb)
+        return;
+    struct topazgpu_escape esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.magic = TOPAZGPU_ESC_MAGIC;
+    esc.nr    = TOPAZGPU_NR_SCANOUT_HINT;
+    esc.size  = sizeof(uint32_t);
+    memcpy(esc.data, &enable, sizeof(enable));
+    D3DDDICB_ESCAPE cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.hDevice               = device->base.hRTDevice.handle;
+    cb.pPrivateDriverData    = &esc;
+    cb.PrivateDriverDataSize = sizeof(esc);
+    (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
+}
+
 VOID APIENTRY a740_create_resource(
     D3D10DDI_HDEVICE hDevice,
     const D3D11DDIARG_CREATERESOURCE *pArgs,
@@ -602,11 +624,15 @@ VOID APIENTRY a740_create_resource(
 
         uint32_t gem_bo = 0;
         uint64_t alloc_size = 0;
+        if (is_primary && use_linear)
+            a740_send_scanout_hint(device, 1u);
         hr = a740_create_or_import_vk_image(
             device, &desc,
             use_linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
             NULL, 0u,
             &resource->vk_memory, &resource->vk_image, &gem_bo, &alloc_size);
+        if (is_primary && use_linear)
+            a740_send_scanout_hint(device, 0u);
         if (FAILED(hr)) {
             free(init_data);
             tritonSetError(&device->base, hr);
