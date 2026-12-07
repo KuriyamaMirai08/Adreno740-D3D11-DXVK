@@ -42,6 +42,19 @@ struct A740VideoDecoderOutputView {
     UINT             arraySize;
 };
 
+#define A740_VIDEO_PENDING_SLOTS 32u
+
+struct A740PendingDpbSlot {
+    uint64_t        tag;
+    ID3D11Resource *pResource;
+    UINT            width;
+    UINT            height;
+    DXGI_FORMAT     format;
+    UINT            mipLevels;
+    UINT            mipSlice;
+    UINT            firstArraySlice;
+};
+
 struct A740VideoDecoder {
     D3D11_1DDI_VIDEO_DECODER_DESC   desc;
     D3D11_1DDI_VIDEO_DECODER_CONFIG config;
@@ -53,6 +66,7 @@ struct A740VideoDecoder {
     uint32_t                        outHeight;
     uint64_t                        frameIdx;
     A740VideoDecoderOutputView     *activeView;
+    A740PendingDpbSlot              pending[A740_VIDEO_PENDING_SLOTS];
     uint8_t                        *ppBuf;
     size_t                          ppCap;
     size_t                          ppLen;
@@ -133,17 +147,13 @@ static bool a740_video_decode_enabled(void) {
     static int s_cached = -1;
     if (s_cached < 0) {
         char buf[16];
-        /* Default OFF (opt-in via ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE=1):
-         * SM8550 Iris v3 (vpu30_4v.mbn) is a STATEFUL display-order HFI VPU that
-         * buffers 2-4 B-frames internally, whereas DXVA2/D3D11VA is a STATELESS
-         * decode-order per-DPB-slice API (BeginFrame(ArraySlice)). Writing Iris's
-         * reordered output into the caller's decode-order ArraySlice puts B/P
-         * frames into the wrong DPB slots and causes back-and-forth playback
-         * jitter on B-frame H.264/HEVC streams. Hardware decode is properly
-         * exposed via the stateful Media Foundation MFT (WinQcomIrisMft.dll),
-         * while DXVK GPU ID3D11VideoProcessor remains enabled for GPU YUV->RGB. */
+        /* Default ON: SM8550 Iris v3 hardware decode (H.264 / HEVC Main & Main10 /
+         * VP9 Profile 0 & 2) runs with HFI_PROP_DECODE_ORDER_OUTPUT=1
+         * (WIN_IRIS_OPEN_FLAG_DECODE_ORDER) + timestamp-tagged DPB slice matching
+         * so B-frame streams decode in hardware with zero display-order jitter.
+         * Set ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE=0 only for A/B diagnostics. */
         DWORD n = GetEnvironmentVariableA("ADRENO_D3D11_VIDEO_ENABLE_IRIS_DECODE", buf, sizeof(buf));
-        s_cached = (n > 0 && buf[0] == '1') ? 1 : 0;
+        s_cached = (n > 0 && buf[0] == '0') ? 0 : 1;
     }
     return s_cached != 0;
 }
@@ -359,6 +369,7 @@ static HRESULT APIENTRY Video_CreateDecoder(
     req.codec        = codec;
     req.coded_width  = pCreate->Desc.SampleWidth;
     req.coded_height = pCreate->Desc.SampleHeight;
+    req.flags        = WIN_IRIS_OPEN_FLAG_DECODE_ORDER;
     if (!DeviceIoControl(hDev, IOCTL_IRIS_OPEN_SESSION, &req, sizeof(req),
                          &resp, sizeof(resp), &ret, NULL) ||
         resp.status != 0 || resp.session_handle == 0u) {
@@ -375,10 +386,51 @@ static HRESULT APIENTRY Video_CreateDecoder(
             resp.output_width, pCreate->Desc.SampleWidth,
             dec->outHeight, resp.output_size, dec->is10Bit);
     }
-    A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%uB h=%u 10bit=%d)",
+    A740_INFO("d3d11video: Iris HW session=%u codec=%u %ux%u (stride=%uB h=%u 10bit=%d dec_order=1)",
               dec->sessionHandle, codec, pCreate->Desc.SampleWidth, pCreate->Desc.SampleHeight,
               dec->outStride, dec->outHeight, (int)dec->is10Bit);
     return S_OK;
+}
+
+static void a740_video_pending_clear_slot(A740PendingDpbSlot *s) {
+    if (!s)
+        return;
+    if (s->pResource)
+        s->pResource->Release();
+    memset(s, 0, sizeof(*s));
+}
+
+static void a740_video_pending_record(
+    A740VideoDecoder *dec, uint64_t tag, const A740VideoDecoderOutputView *view)
+{
+    if (!dec || tag == 0u)
+        return;
+    A740PendingDpbSlot *slot = &dec->pending[tag & (A740_VIDEO_PENDING_SLOTS - 1u)];
+    a740_video_pending_clear_slot(slot);
+    if (!view || !view->pRes || !view->pRes->base.pResource)
+        return;
+    view->pRes->base.pResource->AddRef();
+    slot->tag             = tag;
+    slot->pResource       = view->pRes->base.pResource;
+    slot->width           = view->pRes->base.Width;
+    slot->height          = view->pRes->base.Height;
+    slot->format          = view->pRes->base.Format;
+    slot->mipLevels       = view->pRes->base.MipLevels ? view->pRes->base.MipLevels : 1u;
+    slot->mipSlice        = view->mipSlice;
+    slot->firstArraySlice = view->firstArraySlice;
+}
+
+static bool a740_video_pending_take(
+    A740VideoDecoder *dec, uint64_t tag, A740PendingDpbSlot *out)
+{
+    if (!dec || tag == 0u || !out)
+        return false;
+    A740PendingDpbSlot *slot = &dec->pending[tag & (A740_VIDEO_PENDING_SLOTS - 1u)];
+    if (slot->tag != tag || !slot->pResource)
+        return false;
+    *out = *slot;
+    memset(slot, 0, sizeof(*slot));
+    return true;
 }
 
 static VOID APIENTRY Video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode) {
@@ -386,6 +438,8 @@ static VOID APIENTRY Video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_H
     A740VideoDecoder *dec = static_cast<A740VideoDecoder *>(hDecode.pDrvPrivate);
     if (!dec)
         return;
+    for (uint32_t i = 0; i < A740_VIDEO_PENDING_SLOTS; i++)
+        a740_video_pending_clear_slot(&dec->pending[i]);
     if (dec->hDev != INVALID_HANDLE_VALUE && dec->sessionHandle != 0u) {
         WIN_IRIS_CLOSE_REQ req = { dec->sessionHandle, 0u };
         DWORD ret = 0;
@@ -438,6 +492,71 @@ static HRESULT APIENTRY Video_DecoderBeginFrame(
     dec->scLen      = 0u;
     dec->bsLen      = 0u;
     return S_OK;
+}
+
+static HRESULT a740_video_upload_resp(
+    A740D11Device *dev, A740VideoDecoder *dec,
+    const WIN_IRIS_DECODE_RESP *resp, const uint8_t *pixels)
+{
+    if (!dev || !dev->base.pCtx1 || !dec || !resp || !pixels ||
+        resp->status != IRIS_DECODE_STATUS_OK || resp->out_bytes == 0u)
+        return S_OK;
+
+    A740PendingDpbSlot target = {};
+    bool ownedRef = false;
+    if (resp->timestamp_us != 0u) {
+        if (!a740_video_pending_take(dec, resp->timestamp_us, &target)) {
+            /* Never overwrite dec->activeView with a mismatched/stale frame tag. */
+            return S_OK;
+        }
+        ownedRef = true;
+    } else if (dec->activeView && dec->activeView->pRes && dec->activeView->pRes->base.pResource) {
+        A740D11Resource *dstRes = dec->activeView->pRes;
+        target.pResource       = dstRes->base.pResource;
+        target.width           = dstRes->base.Width;
+        target.height          = dstRes->base.Height;
+        target.format          = dstRes->base.Format;
+        target.mipLevels       = dstRes->base.MipLevels ? dstRes->base.MipLevels : 1u;
+        target.mipSlice        = dec->activeView->mipSlice;
+        target.firstArraySlice = dec->activeView->firstArraySlice;
+    } else {
+        return S_OK;
+    }
+
+    UINT subres     = D3D11CalcSubresource(target.mipSlice, target.firstArraySlice, target.mipLevels);
+    uint32_t texW   = target.width;
+    uint32_t texH   = target.height;
+    uint32_t outH   = resp->out_height ? resp->out_height : dec->outHeight;
+    bool is10       = (resp->bit_depth == 10u || target.format == DXGI_FORMAT_P010 || dec->is10Bit);
+    uint32_t bppY   = is10 ? 2u : 1u;
+    uint32_t stride = a740_d11_iris_row_bytes(
+        resp->out_width ? resp->out_width : dec->outStride,
+        texW, outH, resp->out_bytes, is10);
+    if (resp->out_height) dec->outHeight = resp->out_height;
+    if (stride)           dec->outStride = stride;
+
+    HRESULT hr = S_OK;
+    /* DXVK UpdateSubresource on multi-plane NV12/P010 expects plane 0 (texH rows)
+     * immediately followed by plane 1 (texH/2 rows) with identical SrcRowPitch. */
+    if (outH == texH && stride >= texW * bppY &&
+        (size_t)stride * ((size_t)texH + (size_t)((texH + 1u) / 2u)) <= resp->out_bytes) {
+        dev->base.pCtx1->UpdateSubresource(target.pResource, subres, NULL, pixels, stride, 0);
+    } else {
+        size_t packNeed = (size_t)texW * bppY * ((size_t)texH + (size_t)((texH + 1u) / 2u));
+        if (!a740_video_ensure_cap(&dec->packBuf, &dec->packCap, packNeed)) {
+            hr = E_OUTOFMEMORY;
+        } else {
+            uint32_t packPitch = 0;
+            if (a740_d11_pack_planar_yuv(pixels, resp->out_bytes, stride, outH,
+                                         texW, texH, is10, dec->packBuf, dec->packCap, &packPitch) > 0u) {
+                dev->base.pCtx1->UpdateSubresource(target.pResource, subres, NULL, dec->packBuf, packPitch, 0);
+            }
+        }
+    }
+
+    if (ownedRef && target.pResource)
+        target.pResource->Release();
+    return hr;
 }
 
 static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *dec) {
@@ -527,11 +646,15 @@ static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *de
     if (!a740_video_ensure_cap(&dec->ioBuf, &dec->ioCap, needIo))
         return E_OUTOFMEMORY;
 
+    uint64_t tag = ++dec->frameIdx;
+    if (tag == 0u) tag = ++dec->frameIdx;
+    a740_video_pending_record(dec, tag, dec->activeView);
+
     WIN_IRIS_DECODE_REQ *req = reinterpret_cast<WIN_IRIS_DECODE_REQ *>(dec->ioBuf);
     memset(req, 0, sizeof(*req));
     req->session_handle = dec->sessionHandle;
     req->flags          = 0u;
-    req->timestamp_us   = (++dec->frameIdx) * 33333ULL;
+    req->timestamp_us   = tag;
     req->in_bytes       = (uint32_t)normLen;
     memcpy(dec->ioBuf + sizeof(WIN_IRIS_DECODE_REQ), dec->normBuf, normLen);
 
@@ -544,36 +667,37 @@ static HRESULT a740_video_execute_frame(A740D11Device *dev, A740VideoDecoder *de
         return E_FAIL;
 
     const WIN_IRIS_DECODE_RESP *resp = reinterpret_cast<const WIN_IRIS_DECODE_RESP *>(dec->ioBuf);
-    if (resp->status == 0 && resp->out_bytes > 0u &&
-        dec->activeView && dec->activeView->pRes && dec->activeView->pRes->base.pResource) {
-        A740D11Resource *dstRes = dec->activeView->pRes;
-        UINT mips   = dstRes->base.MipLevels ? dstRes->base.MipLevels : 1u;
-        UINT subres = D3D11CalcSubresource(dec->activeView->mipSlice, dec->activeView->firstArraySlice, mips);
-        const uint8_t *pixels = dec->ioBuf + sizeof(WIN_IRIS_DECODE_RESP);
-        uint32_t texW   = dstRes->base.Width;
-        uint32_t texH   = dstRes->base.Height;
-        uint32_t outH   = resp->out_height ? resp->out_height : dec->outHeight;
-        bool is10       = (resp->bit_depth == 10u || dstRes->base.Format == DXGI_FORMAT_P010 || dec->is10Bit);
-        uint32_t bppY   = is10 ? 2u : 1u;
-        uint32_t stride = a740_d11_iris_row_bytes(
-            resp->out_width ? resp->out_width : dec->outStride,
-            texW, outH, resp->out_bytes, is10);
+    uint64_t lastOutTag = resp->timestamp_us;
+    if (resp->status == IRIS_DECODE_STATUS_OK && resp->out_bytes > 0u) {
+        HRESULT hr = a740_video_upload_resp(dev, dec, resp, dec->ioBuf + sizeof(WIN_IRIS_DECODE_RESP));
+        if (FAILED(hr))
+            return hr;
+    }
 
-        /* DXVK UpdateSubresource on multi-plane NV12/P010 expects plane 0 (texH rows)
-         * immediately followed by plane 1 (texH/2 rows) with identical SrcRowPitch. */
-        if (outH == texH && stride >= texW * bppY &&
-            (size_t)stride * ((size_t)texH + (size_t)((texH + 1u) / 2u)) <= resp->out_bytes) {
-            dev->base.pCtx1->UpdateSubresource(dstRes->base.pResource, subres, NULL, pixels, stride, 0);
-        } else {
-            size_t packNeed = (size_t)texW * bppY * ((size_t)texH + (size_t)((texH + 1u) / 2u));
-            if (!a740_video_ensure_cap(&dec->packBuf, &dec->packCap, packNeed))
-                return E_OUTOFMEMORY;
-            uint32_t packPitch = 0;
-            if (a740_d11_pack_planar_yuv(pixels, resp->out_bytes, stride, outH,
-                                         texW, texH, is10, dec->packBuf, dec->packCap, &packPitch) > 0u) {
-                dev->base.pCtx1->UpdateSubresource(dstRes->base.pResource, subres, NULL, dec->packBuf, packPitch, 0);
-            }
-        }
+    /* If an earlier primed frame came out first, immediately drain any remaining
+     * ready frames (non-blocking) so the current decode-order tag lands in its
+     * DPB slice before EndFrame returns. */
+    for (UINT pull = 0u; pull < 4u && resp->status == IRIS_DECODE_STATUS_OK &&
+         resp->out_bytes > 0u && lastOutTag != tag; pull++) {
+        req = reinterpret_cast<WIN_IRIS_DECODE_REQ *>(dec->ioBuf);
+        memset(req, 0, sizeof(*req));
+        req->session_handle = dec->sessionHandle;
+        req->flags          = IRIS_DECODE_FLAG_NONBLOCK;
+        req->in_bytes       = 0u;
+        retBytes            = 0;
+        ok = DeviceIoControl(dec->hDev, IOCTL_IRIS_DECODE_FRAME,
+                             dec->ioBuf, (DWORD)sizeof(WIN_IRIS_DECODE_REQ),
+                             dec->ioBuf, (DWORD)outTotal,
+                             &retBytes, NULL);
+        if (!ok || retBytes < sizeof(WIN_IRIS_DECODE_RESP))
+            break;
+        resp = reinterpret_cast<const WIN_IRIS_DECODE_RESP *>(dec->ioBuf);
+        lastOutTag = resp->timestamp_us;
+        if (resp->status != IRIS_DECODE_STATUS_OK || resp->out_bytes == 0u)
+            break;
+        HRESULT hr = a740_video_upload_resp(dev, dec, resp, dec->ioBuf + sizeof(WIN_IRIS_DECODE_RESP));
+        if (FAILED(hr))
+            return hr;
     }
     return S_OK;
 }
