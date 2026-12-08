@@ -518,6 +518,13 @@ static uint32_t a740_ddi_shared_misc_flags(UINT ddi_misc) {
     if (ddi_misc & D3D11_1DDI_RESOURCE_MISC_SHARED_NTHANDLE)
         out |= A740_D3D11_MISC_SHARED_NTHANDLE;
 #endif
+#ifdef D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE
+    if (ddi_misc & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE)
+        out |= A740_D3D11_MISC_SHARED_DISPLAYABLE;
+#else
+    if (ddi_misc & 0x00020000u)
+        out |= A740_D3D11_MISC_SHARED_DISPLAYABLE;
+#endif
     return out;
 }
 
@@ -624,14 +631,17 @@ VOID APIENTRY a740_create_resource(
 
         uint32_t gem_bo = 0;
         uint64_t alloc_size = 0;
-        if (is_primary && use_linear)
+        bool want_scanout_wc = (is_primary || bind_present ||
+                                (shared_misc & A740_D3D11_MISC_SHARED_DISPLAYABLE) != 0u) &&
+                               use_linear;
+        if (want_scanout_wc)
             a740_send_scanout_hint(device, 1u);
         hr = a740_create_or_import_vk_image(
             device, &desc,
             use_linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
             NULL, 0u,
             &resource->vk_memory, &resource->vk_image, &gem_bo, &alloc_size);
-        if (is_primary && use_linear)
+        if (want_scanout_wc)
             a740_send_scanout_hint(device, 0u);
         if (FAILED(hr)) {
             free(init_data);

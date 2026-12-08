@@ -298,7 +298,7 @@ static inline bool a740_d11_should_use_linear_shared_ex(
     uint32_t mip_levels, uint32_t array_size, uint32_t sample_count,
     uint32_t dxgi_fmt, bool is_primary_or_present, uint32_t d3d11_misc_flags)
 {
-    if (is_primary_or_present)
+    if (is_primary_or_present || (d3d11_misc_flags & A740_D3D11_MISC_SHARED_DISPLAYABLE) != 0u)
         return true;
     if (mip_levels > 1u || array_size > 1u || sample_count > 1u)
         return false;

@@ -905,10 +905,36 @@ HRESULT APIENTRY a740_dxgi_trim_residency_set(DXGI_DDI_ARG_TRIMRESIDENCYSET *pAr
     return S_OK;
 }
 
+static BOOL a740_dxgi_mpo_format_is_rgb(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
 HRESULT APIENTRY a740_dxgi_check_mpo_colorspace_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *pArgs) {
     if (!pArgs)
         return E_INVALIDARG;
     pArgs->Supported = FALSE;
+    UINT cs = (UINT)pArgs->ColorSpace;
+    if (a740_dxgi_mpo_format_is_rgb(pArgs->Format)) {
+        /* 0=RGB_FULL_G22_NONE_P709, 1=RGB_STUDIO_G22_NONE_P709 */
+        if (cs == 0u || cs == 1u) {
+            pArgs->Supported = TRUE;
+        }
+    } else if (pArgs->Format == DXGI_FORMAT_NV12 && pArgs->VidPnSourceId == 0u) {
+        /* 6/7=YCBCR_601, 8/9/14=YCBCR_709, 22=YCBCR_FULL_G22_NONE */
+        if (cs == 6u || cs == 7u || cs == 8u || cs == 9u || cs == 14u || cs == 22u) {
+            pArgs->Supported = TRUE;
+        }
+    }
     return S_OK;
 }
 
@@ -916,8 +942,15 @@ HRESULT APIENTRY a740_dxgi_get_mpo_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *p
     if (!pArgs)
         return E_INVALIDARG;
     memset(&pArgs->MultiplaneOverlayCaps, 0, sizeof(pArgs->MultiplaneOverlayCaps));
-    pArgs->MultiplaneOverlayCaps.MaxPlanes           = 1u;
-    pArgs->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
+    if (pArgs->VidPnSourceId == 0u) {
+        /* SM8550 DPU 9.0 Target 0: 4 SSPP pairs = Group 0 (VIG0+1: YUV/Scaled) + Group 1 (DMA0..5: 3x 1:1 RGB) */
+        pArgs->MultiplaneOverlayCaps.MaxPlanes           = 4u;
+        pArgs->MultiplaneOverlayCaps.NumCapabilityGroups = 2u;
+    } else {
+        /* Target 1 (External DP on VIG2+VIG3): honest single-plane */
+        pArgs->MultiplaneOverlayCaps.MaxPlanes           = 1u;
+        pArgs->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
+    }
     return S_OK;
 }
 
@@ -925,10 +958,29 @@ HRESULT APIENTRY a740_dxgi_get_mpo_group_caps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYG
     if (!pArgs)
         return E_INVALIDARG;
     memset(&pArgs->MultiplaneOverlayGroupCaps, 0, sizeof(pArgs->MultiplaneOverlayGroupCaps));
-    pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
-    pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
-    pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 1.0f;
-    pArgs->MultiplaneOverlayGroupCaps.OverlayCaps      = DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+    if (pArgs->VidPnSourceId == 0u && pArgs->GroupIndex == 0u) {
+        /* Group 0: VIG0+VIG1 (RGB + YUV NV12 + QSEED4 bilinear scaling 0.25x..8.0x) */
+        pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
+        pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 8.0f;
+        pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.25f;
+        pArgs->MultiplaneOverlayGroupCaps.OverlayCaps      =
+            DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB |
+            DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV |
+            DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER;
+    } else if (pArgs->VidPnSourceId == 0u && pArgs->GroupIndex == 1u) {
+        /* Group 1: DMA0+1, DMA2+3, DMA4+5 (3x 1:1 RGB/BGRA/RGBA + Premultiplied Alpha) */
+        pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 3u;
+        pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
+        pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 1.0f;
+        pArgs->MultiplaneOverlayGroupCaps.OverlayCaps      =
+            DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+    } else {
+        pArgs->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
+        pArgs->MultiplaneOverlayGroupCaps.MaxStretchFactor = 1.0f;
+        pArgs->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 1.0f;
+        pArgs->MultiplaneOverlayGroupCaps.OverlayCaps      =
+            DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB;
+    }
     return S_OK;
 }
 
@@ -941,15 +993,131 @@ HRESULT APIENTRY a740_dxgi_check_mpo_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAY
     if (!pArgs)
         return E_INVALIDARG;
     pArgs->Supported = FALSE;
+    if (pArgs->NumPlanes == 0u || pArgs->NumPlanes > 4u || !pArgs->pDXGIPlanes)
+        return S_OK;
+    if (pArgs->VidPnSourceId != 0u && pArgs->NumPlanes > 1u)
+        return S_OK;
+
+    UINT vig_used = 0u;
+    for (UINT i = 0u; i < pArgs->NumPlanes; i++) {
+        const DXGI_DDI_CHECK_MULTIPLANE_OVERLAY_SUPPORT_PLANE_INFO *pl = &pArgs->pDXGIPlanes[i];
+        A740D11Resource *res = (A740D11Resource *)(uintptr_t)pl->hResource;
+        if (!res || res->is_optimal_shared)
+            return S_OK;
+        BOOL is_yuv = (res->base.Format == DXGI_FORMAT_NV12);
+        if (!is_yuv && !a740_dxgi_mpo_format_is_rgb(res->base.Format))
+            return S_OK;
+        if (pl->PlaneAttributes.Rotation != DXGI_DDI_MODE_ROTATION_IDENTITY)
+            return S_OK;
+        if ((pl->PlaneAttributes.Flags & 3u) != 0u)
+            return S_OK;
+        LONG sw = pl->PlaneAttributes.SrcRect.right  - pl->PlaneAttributes.SrcRect.left;
+        LONG sh = pl->PlaneAttributes.SrcRect.bottom - pl->PlaneAttributes.SrcRect.top;
+        LONG dw = pl->PlaneAttributes.DstRect.right  - pl->PlaneAttributes.DstRect.left;
+        LONG dh = pl->PlaneAttributes.DstRect.bottom - pl->PlaneAttributes.DstRect.top;
+        if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+            return S_OK;
+        BOOL scaled = (sw != dw || sh != dh);
+        if (is_yuv || scaled) {
+            if (pArgs->VidPnSourceId != 0u || vig_used >= 1u)
+                return S_OK;
+            if (dw > sw * 8 || sw > dw * 4 || dh > sh * 8 || sh > dh * 4)
+                return S_OK;
+            vig_used++;
+        }
+    }
+    pArgs->Supported = TRUE;
     return S_OK;
+}
+
+static UINT a740_dxgi_mpo_compute_run_ahead(A740D11Device *device, A740D11Resource *first_res) {
+    UINT chain_len = device->base.lastFlipChainLength;
+    if (first_res && first_res->base.hKMAllocation != 0u) {
+        if (device->base.presentLockInit)
+            EnterCriticalSection(&device->base.presentLock);
+        BOOL seen = FALSE;
+        for (UINT i = 0u; i < device->recent_primary_count; i++) {
+            if (device->recent_primary_allocs[i] == first_res->base.hKMAllocation) {
+                seen = TRUE;
+                break;
+            }
+        }
+        if (!seen && device->recent_primary_count < 4u) {
+            device->recent_primary_allocs[device->recent_primary_count++] = first_res->base.hKMAllocation;
+        }
+        if (device->recent_primary_count > chain_len)
+            chain_len = device->recent_primary_count;
+        if (device->base.presentLockInit)
+            LeaveCriticalSection(&device->base.presentLock);
+    }
+    if (chain_len >= 2u) {
+        UINT run_ahead = chain_len - 1u;
+        if (run_ahead > TRITON_PRESENT_MAX_AHEAD - 1u)
+            run_ahead = TRITON_PRESENT_MAX_AHEAD - 1u;
+        return run_ahead;
+    }
+    return 1u;
 }
 
 HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pArgs) {
     if (!pArgs || !pArgs->hDevice)
         return E_INVALIDARG;
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
     A740_INFO("PresentMPO: planes=%u fl=0x%x int=%u",
               pArgs->PresentPlaneCount, (unsigned)pArgs->Flags.Value, (unsigned)pArgs->FlipInterval);
-    for (UINT i = 0; i < pArgs->PresentPlaneCount && pArgs->pPresentPlanes; i++) {
+    if (!pArgs->pPresentPlanes || pArgs->PresentPlaneCount == 0u)
+        return S_OK;
+
+    A740D11Resource *first_res = NULL;
+    UINT enabled_cnt = 0u;
+    for (UINT i = 0u; i < pArgs->PresentPlaneCount; i++) {
+        if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+            A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+            if (r && r->base.hKMAllocation != 0u) {
+                if (!first_res) first_res = r;
+                enabled_cnt++;
+            }
+        }
+    }
+    if (enabled_cnt == 0u)
+        return S_OK;
+
+    if (device->dxgi_callbacks && device->dxgi_callbacks->pfnPresentMultiplaneOverlayCb) {
+        InterlockedIncrement(&device->base.presentInFlight);
+        UINT run_ahead = a740_dxgi_mpo_compute_run_ahead(device, first_res);
+        HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
+        if (SUCCEEDED(hr)) {
+            if (device->base.presentLockInit)
+                EnterCriticalSection(&device->base.kmCtxLock);
+            hr = a740_ensure_km_context_locked(device);
+            if (SUCCEEDED(hr)) {
+                DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
+                memset(&cb, 0, sizeof(cb));
+                cb.pDXGIContext = pArgs->pDXGIContext;
+                cb.hContext     = device->base.hKMContext;
+                DWORD out_cnt = 0u;
+                for (UINT i = 0u; i < pArgs->PresentPlaneCount &&
+                                  out_cnt < DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS; i++) {
+                    if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+                        A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+                        if (r && r->base.hKMAllocation != 0u) {
+                            cb.AllocationInfo[out_cnt].PresentAllocation = r->base.hKMAllocation;
+                            cb.AllocationInfo[out_cnt].SubResourceIndex  = pArgs->pPresentPlanes[i].SubResourceIndex;
+                            out_cnt++;
+                        }
+                    }
+                }
+                cb.AllocationInfoCount = out_cnt;
+                hr = device->dxgi_callbacks->pfnPresentMultiplaneOverlayCb(device->base.hRTDevice.handle, &cb);
+            }
+            if (device->base.presentLockInit)
+                LeaveCriticalSection(&device->base.kmCtxLock);
+        }
+        InterlockedDecrement(&device->base.presentInFlight);
+        return hr;
+    }
+
+    for (UINT i = 0u; i < pArgs->PresentPlaneCount; i++) {
         if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
             DXGI_DDI_ARG_PRESENT p0 = {0};
             p0.hDevice             = pArgs->hDevice;
@@ -967,9 +1135,105 @@ HRESULT APIENTRY a740_dxgi_present_mpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *pA
 HRESULT APIENTRY a740_dxgi_present_mpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *pArgs) {
     if (!pArgs || !pArgs->hDevice)
         return E_INVALIDARG;
+    A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
     A740_INFO("PresentMPO1: planes=%u fl=0x%x int=%u",
               pArgs->PresentPlaneCount, (unsigned)pArgs->Flags.Value, (unsigned)pArgs->FlipInterval);
-    for (UINT i = 0; i < pArgs->PresentPlaneCount && pArgs->pPresentPlanes; i++) {
+    if (!pArgs->pPresentPlanes || pArgs->PresentPlaneCount == 0u)
+        return S_OK;
+
+    A740D11Resource *first_res = NULL;
+    UINT enabled_cnt = 0u;
+    for (UINT i = 0u; i < pArgs->PresentPlaneCount; i++) {
+        if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+            A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+            if (r && r->base.hKMAllocation != 0u) {
+                if (!first_res) first_res = r;
+                enabled_cnt++;
+            }
+        }
+    }
+    if (device->dxgi_callbacks && device->dxgi_callbacks->pfnPresentMultiplaneOverlay1Cb) {
+        InterlockedIncrement(&device->base.presentInFlight);
+        HRESULT hr = S_OK;
+        if (enabled_cnt > 0u) {
+            UINT run_ahead = a740_dxgi_mpo_compute_run_ahead(device, first_res);
+            hr = a740_sync_gpu_paced(device, run_ahead);
+        }
+        if (SUCCEEDED(hr)) {
+            if (device->base.presentLockInit)
+                EnterCriticalSection(&device->base.kmCtxLock);
+            hr = a740_ensure_km_context_locked(device);
+            if (SUCCEEDED(hr)) {
+                UINT count = pArgs->PresentPlaneCount;
+                if (count > 8u) count = 8u;
+                DXGIDDI_MULTIPLANE_OVERLAY_PLANE_INFO  plane_infos[8];
+                DXGIDDI_MULTIPLANE_OVERLAY_PLANE_INFO *plane_ptrs[8];
+                HANDLE        ctx_list[8];
+                D3DKMT_HANDLE alloc_list[8];
+                memset(plane_infos, 0, sizeof(plane_infos));
+                for (UINT i = 0u; i < count; i++) {
+                    plane_ptrs[i] = &plane_infos[i];
+                    if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+                        A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+                        if (r && r->base.hKMAllocation != 0u) {
+                            ctx_list[i]   = device->base.hKMContext;
+                            alloc_list[i] = r->base.hKMAllocation;
+                            plane_infos[i].ContextCount    = 1u;
+                            plane_infos[i].pContextList    = &ctx_list[i];
+                            plane_infos[i].pAllocationList = &alloc_list[i];
+                        }
+                    }
+                }
+                DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY1 cb;
+                memset(&cb, 0, sizeof(cb));
+                cb.pDXGIContext      = pArgs->pDXGIContext;
+                cb.PresentPlaneCount = (DWORD)count;
+                cb.ppPresentPlanes   = plane_ptrs;
+                hr = device->dxgi_callbacks->pfnPresentMultiplaneOverlay1Cb(device->base.hRTDevice.handle, &cb);
+            }
+            if (device->base.presentLockInit)
+                LeaveCriticalSection(&device->base.kmCtxLock);
+        }
+        InterlockedDecrement(&device->base.presentInFlight);
+        return hr;
+    }
+
+    if (device->dxgi_callbacks && device->dxgi_callbacks->pfnPresentMultiplaneOverlayCb) {
+        InterlockedIncrement(&device->base.presentInFlight);
+        UINT run_ahead = a740_dxgi_mpo_compute_run_ahead(device, first_res);
+        HRESULT hr = a740_sync_gpu_paced(device, run_ahead);
+        if (SUCCEEDED(hr)) {
+            if (device->base.presentLockInit)
+                EnterCriticalSection(&device->base.kmCtxLock);
+            hr = a740_ensure_km_context_locked(device);
+            if (SUCCEEDED(hr)) {
+                DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
+                memset(&cb, 0, sizeof(cb));
+                cb.pDXGIContext = pArgs->pDXGIContext;
+                cb.hContext     = device->base.hKMContext;
+                DWORD out_cnt = 0u;
+                for (UINT i = 0u; i < pArgs->PresentPlaneCount &&
+                                  out_cnt < DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS; i++) {
+                    if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
+                        A740D11Resource *r = (A740D11Resource *)(uintptr_t)pArgs->pPresentPlanes[i].hResource;
+                        if (r && r->base.hKMAllocation != 0u) {
+                            cb.AllocationInfo[out_cnt].PresentAllocation = r->base.hKMAllocation;
+                            cb.AllocationInfo[out_cnt].SubResourceIndex  = pArgs->pPresentPlanes[i].SubResourceIndex;
+                            out_cnt++;
+                        }
+                    }
+                }
+                cb.AllocationInfoCount = out_cnt;
+                hr = device->dxgi_callbacks->pfnPresentMultiplaneOverlayCb(device->base.hRTDevice.handle, &cb);
+            }
+            if (device->base.presentLockInit)
+                LeaveCriticalSection(&device->base.kmCtxLock);
+        }
+        InterlockedDecrement(&device->base.presentInFlight);
+        return hr;
+    }
+
+    for (UINT i = 0u; i < pArgs->PresentPlaneCount; i++) {
         if (pArgs->pPresentPlanes[i].Enabled && pArgs->pPresentPlanes[i].hResource) {
             DXGI_DDI_ARG_PRESENT p0 = {0};
             p0.hDevice             = pArgs->hDevice;

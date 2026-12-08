@@ -109,11 +109,14 @@ static void test_kmd_alloc_abi_and_codec_enum_alignment(void) {
 }
 
 static void test_optimal_shared_tiling_and_storage_bit(void) {
-    /* Primary / presentable MUST ALWAYS remain linear for DPU9 scanout & WSI */
+    /* Primary / presentable / SHARED_DISPLAYABLE MUST ALWAYS remain linear for DPU9 MPO3 scanout */
     CHECK(a740_d11_should_use_linear_shared_ex(
         1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, true, A740_D3D11_MISC_SHARED_NTHANDLE));
     CHECK(a740_d11_should_use_linear_shared_ex(
         1, 1, 1, A740_DXGI_FORMAT_R10G10B10A2_UNORM, true, A740_D3D11_MISC_SHARED_KEYEDMUTEX));
+    CHECK(a740_d11_should_use_linear_shared_ex(
+        1, 1, 1, A740_DXGI_FORMAT_B8G8R8A8_UNORM, false,
+        A740_D3D11_MISC_SHARED_NTHANDLE | A740_D3D11_MISC_SHARED_DISPLAYABLE));
 
     /* Planar YUV MUST remain linear even with NTHANDLE/KEYEDMUTEX */
     CHECK(a740_d11_should_use_linear_shared_ex(
