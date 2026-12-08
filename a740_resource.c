@@ -1116,9 +1116,9 @@ VOID APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE
                     UINT pending = ++device->retired_count;
                     LeaveCriticalSection(&device->retire_lock);
 
-                    /* Bounded VRAM backpressure if an app destroys >128 shared textures
+                    /* Bounded VRAM backpressure if an app destroys >=16 shared textures
                      * without presenting or flushing: kick the submission queue and reap. */
-                    if (pending >= 128u) {
+                    if (pending >= 16u) {
                         (void)DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(device->base.pDev1);
                         a740_reap_retired_vk(device, FALSE);
                     }

@@ -1262,6 +1262,409 @@ def main() -> None:
         "d3d11_video_blit_frag.frag: execute PQ/HLG/BT.2020 tone-mapping & color-space conversion",
     )
 
+    # 10. UMA multi-process memory allocator right-sizing, zero-polling one-shot idle trim,
+    #     and real IDXGIDevice3::Trim() / DxvkDevice::trimMemory() implementation.
+    #     On 8 GB UMA Windows desktops (15-25 concurrent D3D11 processes: DWM, Explorer, Edge,
+    #     WinUI, Steam, etc.), upstream DXVK's discrete-GPU 256 MiB maxChunkSize, HVV 256 MiB
+    #     override, 256 MiB per-pool unused-chunk retention, and submission-only timed cleanup
+    #     pinned 2.2-2.8 GB of non-paged kernel RAM (mostly 128-256 MiB chunks) and caused
+    #     heavy OS paging & window-open frame drops.
+    replace_once(
+        root / "src/dxvk/dxvk_memory.h",
+        "    void cleanupUnusedFromLockedAllocator(\n"
+        "            high_resolution_clock::time_point time);\n",
+        "    void cleanupUnusedFromLockedAllocator(\n"
+        "            high_resolution_clock::time_point time);\n"
+        "\n"
+        "    void cleanupAllFromLockedAllocator();\n"
+        "\n"
+        "    bool hasCachedAllocations();\n",
+        "dxvk_memory.h: declare cleanupAllFromLockedAllocator and hasCachedAllocations",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.h",
+        "    auto pollRelocationList(uint32_t count, VkDeviceSize size) {\n"
+        "      return m_relocations.poll(count, size);\n"
+        "    }\n",
+        "    auto pollRelocationList(uint32_t count, VkDeviceSize size) {\n"
+        "      return m_relocations.poll(count, size);\n"
+        "    }\n"
+        "\n"
+        "    void trim();\n"
+        "\n"
+        "    bool hasIdleCleanupPending();\n",
+        "dxvk_memory.h: declare DxvkMemoryAllocator::trim and hasIdleCleanupPending",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "        m_cacheSize -= PoolCapacityInBytes;\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "  DxvkRelocationList::DxvkRelocationList() {\n",
+        "        m_cacheSize -= PoolCapacityInBytes;\n"
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "\n"
+        "  void DxvkSharedAllocationCache::cleanupAllFromLockedAllocator() {\n"
+        "    for (auto& freeList : m_freeLists) {\n"
+        "      DxvkResourceAllocation* head = nullptr;\n"
+        "      { std::unique_lock freeLock(m_freeMutex);\n"
+        "        head = std::exchange(freeList.head, nullptr);\n"
+        "        freeList.size = 0u;\n"
+        "      }\n"
+        "      if (head)\n"
+        "        m_allocator->freeCachedAllocationsLocked(head);\n"
+        "    }\n"
+        "\n"
+        "    std::unique_lock poolLock(m_poolMutex);\n"
+        "\n"
+        "    for (auto& pool : m_pools) {\n"
+        "      while (pool.listIndex >= 0) {\n"
+        "        int32_t listIndex = pool.listIndex;\n"
+        "        m_allocator->freeCachedAllocationsLocked(m_lists[listIndex].head);\n"
+        "\n"
+        "        pool.listIndex = m_lists[listIndex].next;\n"
+        "        pool.listCount -= 1u;\n"
+        "\n"
+        "        m_lists[listIndex].head = nullptr;\n"
+        "        m_lists[listIndex].next = m_nextList;\n"
+        "        m_nextList = listIndex;\n"
+        "\n"
+        "        if (m_cacheSize >= PoolCapacityInBytes)\n"
+        "          m_cacheSize -= PoolCapacityInBytes;\n"
+        "        else\n"
+        "          m_cacheSize = 0u;\n"
+        "      }\n"
+        "      pool.drainTime = high_resolution_clock::time_point();\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "\n"
+        "  bool DxvkSharedAllocationCache::hasCachedAllocations() {\n"
+        "    { std::unique_lock freeLock(m_freeMutex);\n"
+        "      for (const auto& freeList : m_freeLists) {\n"
+        "        if (freeList.head)\n"
+        "          return true;\n"
+        "      }\n"
+        "    }\n"
+        "    { std::unique_lock poolLock(m_poolMutex);\n"
+        "      return m_cacheSize > 0u;\n"
+        "    }\n"
+        "  }\n"
+        "\n"
+        "\n"
+        "\n"
+        "\n"
+        "  DxvkRelocationList::DxvkRelocationList() {\n",
+        "dxvk_memory.cpp: implement DxvkSharedAllocationCache::cleanupAllFromLockedAllocator and hasCachedAllocations",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "      type.devicePool.maxChunkSize = determineMaxChunkSize(type, false);\n"
+        "      type.mappedPool.maxChunkSize = determineMaxChunkSize(type, true);\n"
+        "\n"
+        "      // Uncached system memory is going to be used for large temporary allocations\n"
+        "      // during resource creation. Account for that by always using full-sized chunks.\n"
+        "      if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)\n"
+        "       && !(type.properties.propertyFlags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)))\n"
+        "        type.mappedPool.nextChunkSize = type.mappedPool.maxChunkSize;\n",
+        "      type.devicePool.maxChunkSize = determineMaxChunkSize(type, false);\n"
+        "      type.mappedPool.maxChunkSize = determineMaxChunkSize(type, true);\n"
+        "\n"
+        "      if (m_device->isUnifiedMemoryArchitecture()) {\n"
+        "        constexpr VkDeviceSize UmaMinChunkSize = 2ull << 20;\n"
+        "        type.devicePool.nextChunkSize = std::min(UmaMinChunkSize, type.devicePool.maxChunkSize);\n"
+        "        type.mappedPool.nextChunkSize = std::min(UmaMinChunkSize, type.mappedPool.maxChunkSize);\n"
+        "      } else if ((type.properties.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)\n"
+        "       && !(type.properties.propertyFlags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))) {\n"
+        "        // Uncached system memory is going to be used for large temporary allocations\n"
+        "        // during resource creation. Account for that by always using full-sized chunks.\n"
+        "        type.mappedPool.nextChunkSize = type.mappedPool.maxChunkSize;\n"
+        "      }\n",
+        "dxvk_memory.cpp: initialize UMA pools with 2 MiB starting chunk size",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "      if (allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {\n"
+        "        if (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {\n",
+        "      if (allocationInfo.properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {\n"
+        "        if (!m_device->isUnifiedMemoryArchitecture()\n"
+        "         && (allocationInfo.properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {\n",
+        "dxvk_memory.cpp: disable discrete-GPU 256 MiB HVV chunk size override on UMA",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "      VkDeviceSize desiredSize = selectedPool.nextChunkSize;\n"
+        "\n"
+        "      while (desiredSize < size * minResourcesPerChunk)\n"
+        "        desiredSize *= 2u;\n",
+        "      VkDeviceSize desiredSize = selectedPool.nextChunkSize;\n"
+        "\n"
+        "      while (desiredSize < size * minResourcesPerChunk && desiredSize < maxChunkSize)\n"
+        "        desiredSize *= 2u;\n"
+        "\n"
+        "      desiredSize = std::min(desiredSize, maxChunkSize);\n",
+        "dxvk_memory.cpp: clamp desiredSize to maxChunkSize in allocateMemory",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "    while (!chunk.memory && desiredSize >= std::max(requiredSize, DxvkMemoryPool::MinChunkSize)) {\n"
+        "      chunk = allocateDeviceMemory(type, desiredSize, nullptr);\n"
+        "      desiredSize /= 2u;\n"
+        "    }\n",
+        "    VkDeviceSize minChunkSize = m_device->isUnifiedMemoryArchitecture()\n"
+        "      ? (2ull << 20)\n"
+        "      : DxvkMemoryPool::MinChunkSize;\n"
+        "\n"
+        "    while (!chunk.memory && desiredSize >= std::max(requiredSize, minChunkSize)) {\n"
+        "      chunk = allocateDeviceMemory(type, desiredSize, nullptr);\n"
+        "      desiredSize /= 2u;\n"
+        "    }\n",
+        "dxvk_memory.cpp: allow 2 MiB minimum chunk fallback on UMA in allocateChunkInPool",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
+        "\n"
+        "    if (&pool == &type.mappedPool)\n"
+        "      maxUnusedMemory *= 4u;\n",
+        "    bool isUma = m_device->isUnifiedMemoryArchitecture();\n"
+        "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
+        "\n"
+        "    if (isUma) {\n"
+        "      maxUnusedMemory = (&pool == &type.mappedPool)\n"
+        "        ? std::min<VkDeviceSize>(pool.maxChunkSize, 4ull << 20)\n"
+        "        : std::min<VkDeviceSize>(pool.maxChunkSize, 2ull << 20);\n"
+        "    } else if (&pool == &type.mappedPool) {\n"
+        "      maxUnusedMemory *= 4u;\n"
+        "    }\n",
+        "dxvk_memory.cpp: cap per-process empty chunk retention on UMA to 2 MiB device / 4 MiB mapped",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "      // Free chunks that have not been used in some time, but only free\n"
+        "      // one chunk per iteration. Reset the timer if we already freed one.\n"
+        "      if (!shouldFree && time != high_resolution_clock::time_point()) {\n"
+        "        if (chunk.unusedTime == high_resolution_clock::time_point() || chunkFreed)\n"
+        "          chunk.unusedTime = time;\n"
+        "        else\n"
+        "          shouldFree = time - chunk.unusedTime >= std::chrono::seconds(20);\n"
+        "      }\n"
+        "\n"
+        "      if (shouldFree) {\n"
+        "        freeDeviceMemory(type, chunk.memory);\n"
+        "        heapAllocated -= chunk.memory.size;\n"
+        "\n"
+        "        chunk = DxvkMemoryChunk();\n"
+        "        pool.pageAllocator.removeChunk(i);\n"
+        "\n"
+        "        chunkFreed = true;\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    return chunkFreed;\n",
+        "      // Free chunks that have not been used in some time.\n"
+        "      if (!shouldFree && time != high_resolution_clock::time_point()) {\n"
+        "        auto idleLimit = isUma ? std::chrono::seconds(5) : std::chrono::seconds(20);\n"
+        "        if (chunk.unusedTime == high_resolution_clock::time_point() || (!isUma && chunkFreed))\n"
+        "          chunk.unusedTime = time;\n"
+        "        else\n"
+        "          shouldFree = time - chunk.unusedTime >= idleLimit;\n"
+        "      }\n"
+        "\n"
+        "      if (shouldFree) {\n"
+        "        freeDeviceMemory(type, chunk.memory);\n"
+        "        heapAllocated -= chunk.memory.size;\n"
+        "\n"
+        "        chunk = DxvkMemoryChunk();\n"
+        "        pool.pageAllocator.removeChunk(i);\n"
+        "\n"
+        "        chunkFreed = true;\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    if (chunkFreed && isUma) {\n"
+        "      constexpr VkDeviceSize UmaMinChunkSize = 2ull << 20;\n"
+        "      while (pool.nextChunkSize > UmaMinChunkSize && pool.nextChunkSize > type.stats.memoryAllocated / 2u)\n"
+        "        pool.nextChunkSize /= 2u;\n"
+        "    }\n"
+        "\n"
+        "    return chunkFreed;\n",
+        "dxvk_memory.cpp: use 5s idle expiry and shrink nextChunkSize on UMA",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "    // Always use at least the minimum chunk size\n"
+        "    return std::max(size, DxvkMemoryPool::MinChunkSize);\n"
+        "  }\n",
+        "    if (m_device->isUnifiedMemoryArchitecture()) {\n"
+        "      // Multi-process Windows UMA desktops run 15-25 concurrent D3D11 devices.\n"
+        "      // Cap chunk size so large surfaces (e.g. 16-25 MiB 3K render targets / D2D\n"
+        "      // atlases) become dedicated exact-size allocations freed immediately on release\n"
+        "      // instead of pinning 128-256 MiB suballocator chunks per process.\n"
+        "      bool compactUma = type.heap->properties.size <= (6ull << 30);\n"
+        "      VkDeviceSize umaCap = mappable\n"
+        "        ? (compactUma ? (8ull << 20) : (16ull << 20))\n"
+        "        : (compactUma ? (16ull << 20) : (32ull << 20));\n"
+        "      size = std::min(size, umaCap);\n"
+        "      return std::max<VkDeviceSize>(size, 2ull << 20);\n"
+        "    }\n"
+        "\n"
+        "    // Always use at least the minimum chunk size\n"
+        "    return std::max(size, DxvkMemoryPool::MinChunkSize);\n"
+        "  }\n",
+        "dxvk_memory.cpp: cap UMA maxChunkSize to 16/8 MiB on <=8 GB SKU (32/16 MiB on >=12 GB)",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_memory.cpp",
+        "    std::unique_lock lock(m_mutex);\n"
+        "    performTimedTasksLocked(currentTime);\n"
+        "  }\n",
+        "    std::unique_lock lock(m_mutex);\n"
+        "    performTimedTasksLocked(currentTime);\n"
+        "  }\n"
+        "\n"
+        "\n"
+        "  void DxvkMemoryAllocator::trim() {\n"
+        "    std::unique_lock lock(m_mutex);\n"
+        "\n"
+        "    for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "      if (m_memTypes[i].sharedCache)\n"
+        "        m_memTypes[i].sharedCache->cleanupAllFromLockedAllocator();\n"
+        "    }\n"
+        "\n"
+        "    for (uint32_t i = 0; i < m_memHeapCount; i++)\n"
+        "      freeEmptyChunksInHeap(m_memHeaps[i], VkDeviceSize(-1), high_resolution_clock::time_point());\n"
+        "  }\n"
+        "\n"
+        "\n"
+        "  bool DxvkMemoryAllocator::hasIdleCleanupPending() {\n"
+        "    std::unique_lock lock(m_mutex);\n"
+        "\n"
+        "    for (uint32_t i = 0; i < m_memTypeCount; i++) {\n"
+        "      auto& type = m_memTypes[i];\n"
+        "\n"
+        "      if (type.sharedCache && type.sharedCache->hasCachedAllocations())\n"
+        "        return true;\n"
+        "\n"
+        "      for (uint32_t j = 0; j < type.devicePool.chunks.size(); j++) {\n"
+        "        if (type.devicePool.chunks[j].memory.memory && !type.devicePool.pageAllocator.pagesUsed(j))\n"
+        "          return true;\n"
+        "      }\n"
+        "\n"
+        "      for (uint32_t j = 0; j < type.mappedPool.chunks.size(); j++) {\n"
+        "        if (type.mappedPool.chunks[j].memory.memory && !type.mappedPool.pageAllocator.pagesUsed(j))\n"
+        "          return true;\n"
+        "      }\n"
+        "    }\n"
+        "\n"
+        "    return false;\n"
+        "  }\n",
+        "dxvk_memory.cpp: implement DxvkMemoryAllocator::trim and hasIdleCleanupPending",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_device.h",
+        "    void markDeviceLost() {\n"
+        "      m_submissionQueue.markDeviceLost();\n"
+        "    }\n",
+        "    void markDeviceLost() {\n"
+        "      m_submissionQueue.markDeviceLost();\n"
+        "    }\n"
+        "\n"
+        "    void trimMemory() {\n"
+        "      m_objects.memoryManager().trim();\n"
+        "    }\n",
+        "dxvk_device.h: expose DxvkDevice::trimMemory()",
+    )
+
+    replace_once(
+        root / "src/dxvk/dxvk_queue.cpp",
+        "  void DxvkSubmissionQueue::submitCmdLists() {\n"
+        "    env::setThreadName(\"dxvk-submit\");\n"
+        "\n"
+        "    while (!m_stopped.load()) {\n"
+        "      DxvkSubmitEntry entry;\n"
+        "\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "\n"
+        "        m_appendCond.wait(lock, [this] {\n"
+        "          return m_stopped.load() || !m_submitQueue.empty();\n"
+        "        });\n"
+        "\n"
+        "        if (m_stopped.load())\n"
+        "          return;\n"
+        "\n"
+        "        entry = std::move(m_submitQueue.front());\n"
+        "      }\n",
+        "  void DxvkSubmissionQueue::submitCmdLists() {\n"
+        "    env::setThreadName(\"dxvk-submit\");\n"
+        "    bool trimmedIdle = false;\n"
+        "\n"
+        "    while (!m_stopped.load()) {\n"
+        "      DxvkSubmitEntry entry;\n"
+        "      bool needIdleTrim = !trimmedIdle\n"
+        "        && m_device->isUnifiedMemoryArchitecture()\n"
+        "        && m_device->m_objects.memoryManager().hasIdleCleanupPending();\n"
+        "\n"
+        "      { std::unique_lock<dxvk::mutex> lock(m_mutex);\n"
+        "\n"
+        "        if (needIdleTrim && m_submitQueue.empty() && !m_stopped.load()) {\n"
+        "          if (!m_appendCond.wait_for(lock, std::chrono::seconds(5), [this] {\n"
+        "            return m_stopped.load() || !m_submitQueue.empty();\n"
+        "          })) {\n"
+        "            lock.unlock();\n"
+        "            m_device->m_objects.memoryManager().trim();\n"
+        "            trimmedIdle = true;\n"
+        "            continue;\n"
+        "          }\n"
+        "        } else {\n"
+        "          m_appendCond.wait(lock, [this] {\n"
+        "            return m_stopped.load() || !m_submitQueue.empty();\n"
+        "          });\n"
+        "        }\n"
+        "\n"
+        "        if (m_stopped.load())\n"
+        "          return;\n"
+        "\n"
+        "        entry = std::move(m_submitQueue.front());\n"
+        "        trimmedIdle = false;\n"
+        "      }\n",
+        "dxvk_queue.cpp: add zero-polling one-shot 5s idle trim for UMA processes",
+    )
+
+    replace_once(
+        root / "src/d3d11/d3d11_device.cpp",
+        "  void STDMETHODCALLTYPE D3D11DXGIDevice::Trim() {\n"
+        "    static bool s_errorShown = false;\n"
+        "\n"
+        "    if (!std::exchange(s_errorShown, true))\n"
+        "      Logger::warn(\"D3D11DXGIDevice::Trim: Stub\");\n"
+        "  }\n",
+        "  void STDMETHODCALLTYPE D3D11DXGIDevice::Trim() {\n"
+        "    if (m_dxvkDevice != nullptr)\n"
+        "      m_dxvkDevice->trimMemory();\n"
+        "  }\n",
+        "d3d11_device.cpp: wire D3D11DXGIDevice::Trim() to DxvkDevice::trimMemory()",
+    )
+
     print("DXVK Adreno 740 UMD patches applied cleanly.")
 
 

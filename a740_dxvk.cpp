@@ -273,6 +273,20 @@ HRESULT DXVK_IDXGIVkInteropDevice1_FlushRenderingCommands(ID3D11Device1 *device)
     return S_OK;
 }
 
+void DXVK_TrimMemory(ID3D11Device1 *device)
+{
+    if (!device)
+        return;
+    try {
+        auto *d3d11Dev = static_cast<dxvk::D3D11Device *>(device);
+        dxvk::Rc<dxvk::DxvkDevice> dxvkDev = d3d11Dev->GetDXVKDevice();
+        if (dxvkDev != nullptr)
+            dxvkDev->trimMemory();
+    } catch (const dxvk::DxvkError &e) {
+        dxvk::Logger::err(e.message());
+    }
+}
+
 HRESULT DXVK_ReadBufferBytes(
     ID3D11Device1 *device, ID3D11DeviceContext1 *ctx,
     ID3D11Resource *res, UINT offset, UINT size, void *dst)

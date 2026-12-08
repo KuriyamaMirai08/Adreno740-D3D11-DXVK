@@ -850,12 +850,18 @@ HRESULT APIENTRY a740_dxgi_resolve_shared_resource(DXGI_DDI_ARG_RESOLVESHAREDRES
 }
 
 HRESULT APIENTRY a740_dxgi_offer_resources(DXGI_DDI_ARG_OFFERRESOURCES *pArgs) {
-    (void)pArgs;
+    if (pArgs && pArgs->hDevice && pArgs->Resources > 0u) {
+        A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+        a740_reap_retired_vk(device, FALSE);
+    }
     return S_OK;
 }
 
 HRESULT APIENTRY a740_dxgi_offer_resources1(DXGI_DDI_ARG_OFFERRESOURCES1 *pArgs) {
-    (void)pArgs;
+    if (pArgs && pArgs->hDevice && pArgs->Resources > 0u) {
+        A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+        a740_reap_retired_vk(device, FALSE);
+    }
     return S_OK;
 }
 
@@ -888,7 +894,14 @@ HRESULT APIENTRY a740_dxgi_check_present_duration_support(DXGI_DDI_ARG_CHECKPRES
 }
 
 HRESULT APIENTRY a740_dxgi_trim_residency_set(DXGI_DDI_ARG_TRIMRESIDENCYSET *pArgs) {
-    (void)pArgs;
+    if (pArgs && pArgs->hDevice) {
+        A740D11Device *device = (A740D11Device *)(uintptr_t)pArgs->hDevice;
+        a740_reap_retired_vk(device, FALSE);
+        if (device->base.pDev1 &&
+            SUCCEEDED(ID3D11Device1_GetDeviceRemovedReason(device->base.pDev1))) {
+            DXVK_TrimMemory(device->base.pDev1);
+        }
+    }
     return S_OK;
 }
 
