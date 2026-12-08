@@ -1000,7 +1000,7 @@ HRESULT APIENTRY a740_dxgi_check_mpo_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAY
 
     UINT vig_used = 0u;
     for (UINT i = 0u; i < pArgs->NumPlaneInfo; i++) {
-        const DXGI_DDI_CHECK_MULTIPLANEOVERLAYSUPPORT_PLANE_INFO *pl = &pArgs->pPlaneInfo[i];
+        const struct DXGI_DDI_CHECK_MULTIPLANEOVERLAYSUPPORT_PLANE_INFO *pl = &pArgs->pPlaneInfo[i];
         A740D11Resource *res = (A740D11Resource *)(uintptr_t)pl->hResource;
         if (!res || res->is_optimal_shared)
             return S_OK;
