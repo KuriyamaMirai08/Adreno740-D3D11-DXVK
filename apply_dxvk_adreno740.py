@@ -1445,14 +1445,9 @@ def main() -> None:
         "    bool isUma = m_device->isUnifiedMemoryArchitecture();\n"
         "    VkDeviceSize maxUnusedMemory = pool.maxChunkSize;\n"
         "\n"
-        "    if (isUma) {\n"
-        "      maxUnusedMemory = (&pool == &type.mappedPool)\n"
-        "        ? std::min<VkDeviceSize>(pool.maxChunkSize, 4ull << 20)\n"
-        "        : std::min<VkDeviceSize>(pool.maxChunkSize, 2ull << 20);\n"
-        "    } else if (&pool == &type.mappedPool) {\n"
-        "      maxUnusedMemory *= 4u;\n"
-        "    }\n",
-        "dxvk_memory.cpp: cap per-process empty chunk retention on UMA to 2 MiB device / 4 MiB mapped",
+        "    if (!isUma && &pool == &type.mappedPool)\n"
+        "      maxUnusedMemory *= 4u;\n",
+        "dxvk_memory.cpp: keep 1 working empty chunk while active on UMA (freed after 5s idle) to avoid per-frame alloc thrashing",
     )
 
     replace_once(
@@ -1515,13 +1510,12 @@ def main() -> None:
         "  }\n",
         "    if (m_device->isUnifiedMemoryArchitecture()) {\n"
         "      // Multi-process Windows UMA desktops run 15-25 concurrent D3D11 devices.\n"
-        "      // Cap chunk size so large surfaces (e.g. 16-25 MiB 3K render targets / D2D\n"
-        "      // atlases) become dedicated exact-size allocations freed immediately on release\n"
-        "      // instead of pinning 128-256 MiB suballocator chunks per process.\n"
-        "      bool compactUma = type.heap->properties.size <= (6ull << 30);\n"
-        "      VkDeviceSize umaCap = mappable\n"
-        "        ? (compactUma ? (8ull << 20) : (16ull << 20))\n"
-        "        : (compactUma ? (16ull << 20) : (32ull << 20));\n"
+        "      // Cap chunk size to 32 MiB device / 16 MiB mapped (8x/4x smaller than\n"
+        "      // discrete-GPU defaults) so 16-25 MiB 3K render targets and D2D atlases\n"
+        "      // become dedicated exact-size allocations without pinning 128-256 MiB\n"
+        "      // chunks, while 4-8 MiB browser/Skia/game surfaces still suballocate\n"
+        "      // cleanly with zero per-frame vkAllocateMemory/vkFreeMemory thrashing.\n"
+        "      VkDeviceSize umaCap = mappable ? (16ull << 20) : (32ull << 20);\n"
         "      size = std::min(size, umaCap);\n"
         "      return std::max<VkDeviceSize>(size, 2ull << 20);\n"
         "    }\n"
@@ -1529,7 +1523,7 @@ def main() -> None:
         "    // Always use at least the minimum chunk size\n"
         "    return std::max(size, DxvkMemoryPool::MinChunkSize);\n"
         "  }\n",
-        "dxvk_memory.cpp: cap UMA maxChunkSize to 16/8 MiB on <=8 GB SKU (32/16 MiB on >=12 GB)",
+        "dxvk_memory.cpp: cap UMA maxChunkSize to 32 MiB device / 16 MiB mapped",
     )
 
     replace_once(
