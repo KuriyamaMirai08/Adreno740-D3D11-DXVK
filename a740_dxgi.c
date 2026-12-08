@@ -993,14 +993,14 @@ HRESULT APIENTRY a740_dxgi_check_mpo_support(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAY
     if (!pArgs)
         return E_INVALIDARG;
     pArgs->Supported = FALSE;
-    if (pArgs->NumPlanes == 0u || pArgs->NumPlanes > 4u || !pArgs->pDXGIPlanes)
+    if (pArgs->NumPlaneInfo == 0u || pArgs->NumPlaneInfo > 4u || !pArgs->pPlaneInfo)
         return S_OK;
-    if (pArgs->VidPnSourceId != 0u && pArgs->NumPlanes > 1u)
+    if (pArgs->VidPnSourceId != 0u && pArgs->NumPlaneInfo > 1u)
         return S_OK;
 
     UINT vig_used = 0u;
-    for (UINT i = 0u; i < pArgs->NumPlanes; i++) {
-        const DXGI_DDI_CHECK_MULTIPLANE_OVERLAY_SUPPORT_PLANE_INFO *pl = &pArgs->pDXGIPlanes[i];
+    for (UINT i = 0u; i < pArgs->NumPlaneInfo; i++) {
+        const DXGI_DDI_CHECK_MULTIPLANEOVERLAYSUPPORT_PLANE_INFO *pl = &pArgs->pPlaneInfo[i];
         A740D11Resource *res = (A740D11Resource *)(uintptr_t)pl->hResource;
         if (!res || res->is_optimal_shared)
             return S_OK;
