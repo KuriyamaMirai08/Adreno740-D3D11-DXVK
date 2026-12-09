@@ -786,7 +786,7 @@ HRESULT APIENTRY a740_dxgi_query_resource_residency(DXGI_DDI_ARG_QUERYRESOURCERE
 #define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005u
 #endif
 
-static void a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms) {
+void a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms) {
     if (!device || gem_bo == 0u || !device->base.pAdapter ||
         !device->base.pAdapter->hRTAdapter.handle ||
         !device->base.KTCallbacks.pfnEscapeCb) {
@@ -835,7 +835,10 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     *last = first;
     last->base.hRTResource = rt;
     last->base.pViewList   = views;
-    uint32_t new_back_bo = ((A740D11Resource *)(uintptr_t)pArgs->pResources[0])->gem_bo;
+    A740D11Resource *new_back = (A740D11Resource *)(uintptr_t)pArgs->pResources[0];
+    if (new_back) {
+        new_back->needs_scanout_wait = (new_back->gem_bo != 0u) ? TRUE : FALSE;
+    }
     ReleaseSRWLockExclusive(&device->base.viewListLock);
 
     for (UINT i = 0; i < pArgs->Resources; i++) {
@@ -856,12 +859,9 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
         device->base.pUMCallbacks->pfnStateOmRenderTargetsCb(device->base.hRTCoreLayer);
     }
 
-    /* Wait for DPU9 VBlank to release the newly-rotated backbuffer 0 if it is still
-     * actively scanning out (emulates dxgmms2 primary-scanout write lock for Turnip
-     * escapes, preventing mid-scanout GMEM clear white-band flashes on 2-buffer chains). */
-    if (new_back_bo != 0u) {
-        a740_wait_scanout_idle(device, new_back_bo, 25u);
-    }
+    /* Defer scanout-idle wait until the first Clear/SetRenderTargets/Copy into new_back
+     * so SwapChain->Present1() returns immediately before VSync (keeps full 120 Hz pacing
+     * in Chromium/Viz while still blocking mid-scanout GMEM overwrites on 2-buffer chains). */
     return S_OK;
 }
 

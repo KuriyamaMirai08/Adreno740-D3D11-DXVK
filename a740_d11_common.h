@@ -130,6 +130,7 @@ typedef struct A740D11Resource {
     VkDeviceMemory  vk_memory;
     VkImage         vk_image;
     uint32_t        gem_bo;
+    BOOL            needs_scanout_wait;
     BOOL            owns_km_alloc;
     BOOL            is_optimal_shared;
     BOOL            is_resident;
@@ -155,6 +156,7 @@ VOID    APIENTRY a740_open_resource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_
 VOID    APIENTRY a740_destroy_resource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource);
 
 /* DXGI entrypoints */
+void    a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms);
 HRESULT a740_sync_gpu_paced(A740D11Device *device, UINT run_ahead);
 HRESULT a740_sync_gpu_done(A740D11Device *device);
 HRESULT APIENTRY a740_dxgi_present(DXGI_DDI_ARG_PRESENT *pArgs);

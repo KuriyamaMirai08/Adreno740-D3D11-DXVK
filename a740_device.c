@@ -232,6 +232,125 @@ VOID APIENTRY a740_destroy_device(D3D10DDI_HDEVICE hDevice) {
     memset(device, 0, sizeof(*device));
 }
 
+/* Deferred DPU9 scanout-release barrier on first GPU write to a rotated swapchain backbuffer.
+ * Keeps SwapChain->Present1() non-blocking (full 120 Hz compositor cadence) while guaranteeing
+ * Adreno 740 never clears or draws into a buffer that DPU9 is still actively scanning out. */
+extern void APIENTRY tritonSetRenderTargets(
+    D3D10DDI_HDEVICE, const D3D10DDI_HRENDERTARGETVIEW *, UINT, UINT,
+    D3D10DDI_HDEPTHSTENCILVIEW, const D3D11DDI_HUNORDEREDACCESSVIEW *,
+    const UINT *, UINT, UINT, UINT, UINT);
+extern void APIENTRY tritonClearRenderTargetView(
+    D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW, FLOAT[4]);
+extern void APIENTRY tritonClearView(
+    D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE, VOID *, const FLOAT[4],
+    const D3D10_DDI_RECT *, UINT);
+extern void APIENTRY tritonResourceCopy(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10DDI_HRESOURCE);
+extern void APIENTRY tritonResourceCopyRegion(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT, UINT, UINT,
+    D3D10DDI_HRESOURCE, UINT, const D3D10_DDI_BOX *);
+extern void APIENTRY tritonResourceCopyRegion_11_1(
+    D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT, UINT, UINT,
+    D3D10DDI_HRESOURCE, UINT, const D3D10_DDI_BOX *, UINT);
+
+static inline void a740_consume_scanout_wait(A740D11Device *dev, A740D11Resource *res) {
+    if (dev && res && res->needs_scanout_wait) {
+        res->needs_scanout_wait = FALSE;
+        if (res->gem_bo != 0u) {
+            a740_wait_scanout_idle(dev, res->gem_bo, 25u);
+        }
+    }
+}
+
+static void APIENTRY a740_set_render_targets(
+    D3D10DDI_HDEVICE hDevice,
+    const D3D10DDI_HRENDERTARGETVIEW *phRTVs,
+    UINT NumRTVs, UINT ClearSlots,
+    D3D10DDI_HDEPTHSTENCILVIEW hDSV,
+    const D3D11DDI_HUNORDEREDACCESSVIEW *phUAVs,
+    const UINT *pUAVInitialCounts,
+    UINT UAVStartSlot, UINT NumUAVs,
+    UINT UAVRangeStart, UINT UAVRangeSize)
+{
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    if (dev && phRTVs) {
+        for (UINT i = 0u; i < NumRTVs; i++) {
+            PTRITON_RTVIEW v = (PTRITON_RTVIEW)phRTVs[i].pDrvPrivate;
+            if (v && v->pResource) {
+                a740_consume_scanout_wait(dev, (A740D11Resource *)v->pResource);
+            }
+        }
+    }
+    tritonSetRenderTargets(hDevice, phRTVs, NumRTVs, ClearSlots, hDSV,
+                           phUAVs, pUAVInitialCounts, UAVStartSlot, NumUAVs,
+                           UAVRangeStart, UAVRangeSize);
+}
+
+static void APIENTRY a740_clear_render_target_view(
+    D3D10DDI_HDEVICE hDevice,
+    D3D10DDI_HRENDERTARGETVIEW hRTV,
+    FLOAT color[4])
+{
+    A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+    PTRITON_RTVIEW v   = (PTRITON_RTVIEW)hRTV.pDrvPrivate;
+    if (dev && v && v->pResource) {
+        a740_consume_scanout_wait(dev, (A740D11Resource *)v->pResource);
+    }
+    tritonClearRenderTargetView(hDevice, hRTV, color);
+}
+
+static void APIENTRY a740_clear_view(
+    D3D10DDI_HDEVICE hDevice, D3D11DDI_HANDLETYPE HandleType,
+    VOID *hView, const FLOAT Color[4],
+    const D3D10_DDI_RECT *pRect, UINT NumRects)
+{
+    if (HandleType == D3D10DDI_HT_RENDERTARGETVIEW && hView) {
+        A740D11Device *dev = (A740D11Device *)hDevice.pDrvPrivate;
+        PTRITON_RTVIEW v   = (PTRITON_RTVIEW)hView;
+        if (dev && v->pResource) {
+            a740_consume_scanout_wait(dev, (A740D11Resource *)v->pResource);
+        }
+    }
+    tritonClearView(hDevice, HandleType, hView, Color, pRect, NumRects);
+}
+
+static void APIENTRY a740_resource_copy(
+    D3D10DDI_HDEVICE hDevice,
+    D3D10DDI_HRESOURCE hDstResource,
+    D3D10DDI_HRESOURCE hSrcResource)
+{
+    a740_consume_scanout_wait((A740D11Device *)hDevice.pDrvPrivate,
+                              (A740D11Resource *)hDstResource.pDrvPrivate);
+    tritonResourceCopy(hDevice, hDstResource, hSrcResource);
+}
+
+static void APIENTRY a740_resource_copy_region(
+    D3D10DDI_HDEVICE hDevice,
+    D3D10DDI_HRESOURCE hDstResource, UINT DstSubresource,
+    UINT DstX, UINT DstY, UINT DstZ,
+    D3D10DDI_HRESOURCE hSrcResource, UINT SrcSubresource,
+    const D3D10_DDI_BOX *pSrcBox)
+{
+    a740_consume_scanout_wait((A740D11Device *)hDevice.pDrvPrivate,
+                              (A740D11Resource *)hDstResource.pDrvPrivate);
+    tritonResourceCopyRegion(hDevice, hDstResource, DstSubresource,
+                             DstX, DstY, DstZ, hSrcResource, SrcSubresource, pSrcBox);
+}
+
+static void APIENTRY a740_resource_copy_region_11_1(
+    D3D10DDI_HDEVICE hDevice,
+    D3D10DDI_HRESOURCE hDstResource, UINT DstSubresource,
+    UINT DstX, UINT DstY, UINT DstZ,
+    D3D10DDI_HRESOURCE hSrcResource, UINT SrcSubresource,
+    const D3D10_DDI_BOX *pSrcBox, UINT CopyFlags)
+{
+    a740_consume_scanout_wait((A740D11Device *)hDevice.pDrvPrivate,
+                              (A740D11Resource *)hDstResource.pDrvPrivate);
+    tritonResourceCopyRegion_11_1(hDevice, hDstResource, DstSubresource,
+                                  DstX, DstY, DstZ, hSrcResource, SrcSubresource,
+                                  pSrcBox, CopyFlags);
+}
+
 HRESULT APIENTRY a740_create_device(
     D3D10DDI_HADAPTER hAdapter, D3D10DDIARG_CREATEDEVICE *pArgs)
 {
@@ -505,6 +624,15 @@ HRESULT APIENTRY a740_create_device(
     pArgs->p11DeviceFuncs->pfnOpenResource                  = a740_open_resource;
     pArgs->p11DeviceFuncs->pfnDestroyResource               = a740_destroy_resource;
     pArgs->p11DeviceFuncs->pfnCheckFormatSupport            = a740_check_format_support;
+    pArgs->p11DeviceFuncs->pfnSetRenderTargets              = a740_set_render_targets;
+    pArgs->p11DeviceFuncs->pfnClearRenderTargetView         = a740_clear_render_target_view;
+    pArgs->p11DeviceFuncs->pfnResourceCopy                  = a740_resource_copy;
+    if (pArgs->Interface == D3D11_0_DDI_INTERFACE_VERSION) {
+        pArgs->p11DeviceFuncs->pfnResourceCopyRegion        = a740_resource_copy_region;
+    } else {
+        pArgs->p11_1DeviceFuncs->pfnResourceCopyRegion      = a740_resource_copy_region_11_1;
+        pArgs->p11_1DeviceFuncs->pfnClearView               = a740_clear_view;
+    }
 
     /* Wire D3D11.1 / WDDM 2.0 / WDDM 2.1 Video SubObject (GPU VideoProcessor + opt-in Iris DXVA) */
     if (pArgs->ppfnRetrieveSubObject) {
