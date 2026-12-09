@@ -782,6 +782,35 @@ HRESULT APIENTRY a740_dxgi_query_resource_residency(DXGI_DDI_ARG_QUERYRESOURCERE
     return ret;
 }
 
+#ifndef TOPAZGPU_NR_WAIT_SCANOUT_IDLE
+#define TOPAZGPU_NR_WAIT_SCANOUT_IDLE 0x1005u
+#endif
+
+static void a740_wait_scanout_idle(A740D11Device *device, uint32_t gem_bo, uint32_t timeout_ms) {
+    if (!device || gem_bo == 0u || !device->base.pAdapter ||
+        !device->base.pAdapter->hRTAdapter.handle ||
+        !device->base.KTCallbacks.pfnEscapeCb) {
+        return;
+    }
+    struct {
+        uint32_t handle;
+        uint32_t timeout_ms;
+    } req = { gem_bo, timeout_ms };
+    struct topazgpu_escape esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.magic = TOPAZGPU_ESC_MAGIC;
+    esc.nr    = TOPAZGPU_NR_WAIT_SCANOUT_IDLE;
+    esc.size  = (uint32_t)sizeof(req);
+    memcpy(esc.data, &req, sizeof(req));
+
+    D3DDDICB_ESCAPE cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.hDevice               = device->base.hRTDevice.handle;
+    cb.pPrivateDriverData    = &esc;
+    cb.PrivateDriverDataSize = sizeof(esc);
+    (void)device->base.KTCallbacks.pfnEscapeCb(device->base.pAdapter->hRTAdapter.handle, &cb);
+}
+
 HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *pArgs) {
     if (!pArgs || !pArgs->hDevice || pArgs->Resources <= 1u)
         return S_OK;
@@ -806,6 +835,7 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
     *last = first;
     last->base.hRTResource = rt;
     last->base.pViewList   = views;
+    uint32_t new_back_bo = ((A740D11Resource *)(uintptr_t)pArgs->pResources[0])->gem_bo;
     ReleaseSRWLockExclusive(&device->base.viewListLock);
 
     for (UINT i = 0; i < pArgs->Resources; i++) {
@@ -824,6 +854,13 @@ HRESULT APIENTRY a740_dxgi_rotate_resource_identities(DXGI_DDI_ARG_ROTATE_RESOUR
             device->base.pUMCallbacks->pfnStateCsUavCb(device->base.hRTCoreLayer, 0, D3D11_PS_CS_UAV_REGISTER_COUNT);
         }
         device->base.pUMCallbacks->pfnStateOmRenderTargetsCb(device->base.hRTCoreLayer);
+    }
+
+    /* Wait for DPU9 VBlank to release the newly-rotated backbuffer 0 if it is still
+     * actively scanning out (emulates dxgmms2 primary-scanout write lock for Turnip
+     * escapes, preventing mid-scanout GMEM clear white-band flashes on 2-buffer chains). */
+    if (new_back_bo != 0u) {
+        a740_wait_scanout_idle(device, new_back_bo, 25u);
     }
     return S_OK;
 }

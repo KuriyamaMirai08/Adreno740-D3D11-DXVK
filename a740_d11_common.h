@@ -129,6 +129,7 @@ typedef struct A740D11Resource {
     TRITON_RESOURCE base;
     VkDeviceMemory  vk_memory;
     VkImage         vk_image;
+    uint32_t        gem_bo;
     BOOL            owns_km_alloc;
     BOOL            is_optimal_shared;
     BOOL            is_resident;

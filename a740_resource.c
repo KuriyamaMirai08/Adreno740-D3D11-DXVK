@@ -731,6 +731,7 @@ VOID APIENTRY a740_create_resource(
 
         resource->base.hKMAllocation = ai.hAllocation;
         resource->base.hKMResource   = allocate.hKMResource;
+        resource->gem_bo             = gem_bo;
         resource->owns_km_alloc      = TRUE;
         resource->is_optimal_shared  = !use_linear ? TRUE : FALSE;
 
@@ -938,6 +939,7 @@ VOID APIENTRY a740_open_resource(
     resource->base.IsPresentable = (a->flags & TOPAZGPU_ALLOC_F_PRIMARY) ? TRUE : FALSE;
     resource->base.hKMResource   = pArgs->hKMResource.handle;
     resource->base.hKMAllocation = hAlloc;
+    resource->gem_bo             = a->bo;
     resource->owns_km_alloc      = FALSE;
     resource->is_optimal_shared  = is_opt ? TRUE : FALSE;
 
